@@ -5,6 +5,10 @@ use ramal::ui::App;
 use std::path::PathBuf;
 
 fn main() -> eframe::Result {
+    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    if let Some(code) = ramal::cli::main(&args) {
+        std::process::exit(code);
+    }
     // `ramal .` abre la carpeta indicada.
     let open = std::env::args_os()
         .nth(1)

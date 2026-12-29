@@ -50,6 +50,9 @@ pub struct Config {
     pub editor: String,
     pub clone_dir: Option<PathBuf>,
     pub window: Option<[f32; 2]>,
+    /// Fecha del archivo que ya se leyó o escribió.
+    #[serde(skip)]
+    stamp: Option<std::time::SystemTime>,
 }
 
 impl Default for Config {
@@ -68,6 +71,7 @@ impl Default for Config {
             editor: String::new(),
             clone_dir: None,
             window: None,
+            stamp: None,
         }
     }
 }
@@ -88,19 +92,39 @@ fn dir() -> PathBuf {
     }
 }
 
+fn modified() -> Option<std::time::SystemTime> {
+    std::fs::metadata(dir().join("config.json")).and_then(|m| m.modified()).ok()
+}
+
 impl Config {
     pub fn load() -> Self {
-        std::fs::read(dir().join("config.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        let stamp = modified();
+        let read = std::fs::read(dir().join("config.json")).ok();
+        let cfg: Self = read.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        Self { stamp, ..cfg }
+    }
+
+    /// Toma la lista de repositorios si otro proceso (`ramal alias`, …) la cambió.
+    pub fn sync(&mut self) -> bool {
+        let now = modified();
+        if now.is_none() || now == self.stamp {
+            return false;
+        }
+        let disk = Self::load();
+        self.stamp = disk.stamp;
+        (self.repos, self.recent, self.current) = (disk.repos, disk.recent, disk.current);
+        true
     }
 
     /// Escribe a un temporal y renombra: un cierre a medias no pierde la lista.
-    pub fn save(&self) {
+    pub fn save(&mut self) {
         let d = dir();
         let tmp = d.join("config.json.tmp");
         let ok = std::fs::create_dir_all(&d).is_ok()
             && serde_json::to_vec_pretty(self).is_ok_and(|b| std::fs::write(&tmp, b).is_ok());
         if ok {
             let _ = std::fs::rename(&tmp, d.join("config.json"));
+            self.stamp = modified();
         }
     }
 

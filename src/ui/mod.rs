@@ -1185,8 +1185,24 @@ impl App {
         }
     }
 
+    /// Refleja lo que se cambió desde la línea de comandos.
+    fn sync_config(&mut self) {
+        let before = self.cfg.current.clone();
+        if !self.cfg.sync() {
+            return;
+        }
+        if let Some(s) = &mut self.session {
+            s.name = self.cfg.label(&s.info.root);
+        }
+        self.load_repos();
+        if self.cfg.current != before && let Some(p) = self.cfg.current.clone() {
+            self.open(p);
+        }
+    }
+
     pub fn frame(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        self.sync_config();
         self.pump();
         self.tick(&ctx);
         self.shortcuts(&ctx);
@@ -1229,6 +1245,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.cfg.sync();
         self.cfg.save();
     }
 }

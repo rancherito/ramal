@@ -30,6 +30,18 @@ por traer, `↑1` por enviar. El botón `+` importa la lista de GitHub Desktop (
 alias), busca repositorios en una carpeta, clona o crea. El estado se relee al
 volver a la ventana; los commits por traer, con «Buscar cambios en todos».
 
+## Línea de comandos
+
+El mismo binario sirve para agentes y scripts: responde JSON, no pregunta nada y
+usa los alias de la lista. `ramal help` muestra todos los comandos.
+
+```bash
+ramal repos --pending
+ramal status -r "web - docs"
+ramal commit -r "web - docs" -m "docs: corrige enlace" DEMOS.md
+ramal push -r "web - docs"
+```
+
 ## Cuenta
 
 Usa la sesión de GitHub CLI (`gh`), o la inicia desde la app con un código en

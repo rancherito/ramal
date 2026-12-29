@@ -102,6 +102,11 @@ pub fn load_user_path() {
     });
 }
 
+/// En la línea de comandos el PATH ya es el del usuario.
+pub fn use_own_path() {
+    let _ = USER_PATH.set(std::env::var("PATH").unwrap_or_default());
+}
+
 pub fn user_path() -> String {
     let start = Instant::now();
     loop {
