@@ -314,12 +314,12 @@ impl App {
                         // Tamaño y fecha bastan para saber si cambió en disco.
                         let m = std::fs::metadata(root.join(&f.path)).ok();
                         format!("{:?}", m.map(|m| (m.len(), m.modified().ok())))
-                    }, |o| diff::worktree(&root, &f, unborn, o), |rel, max, old| {
+                    }, |o| diff::worktree(&root, &f, unborn, o), |rel, old| {
                         if old {
                             let from = f.orig.as_deref().unwrap_or(rel);
-                            if f.kind == status::FileKind::New { None } else { media::from_git(&root, &format!("HEAD:{from}"), max) }
+                            (f.kind != status::FileKind::New).then(|| media::Source::Git(root.clone(), format!("HEAD:{from}")))
                         } else {
-                            media::from_disk(&root, rel, max)
+                            Some(media::Source::Disk(root.clone(), rel.to_owned()))
                         }
                     });
                     r.send(Event::Diff { key: DiffKey::Worktree { path: f.path }, result, sizes, media });
@@ -333,9 +333,9 @@ impl App {
                     let result = diff::commit(&root, d.parent.as_deref(), &d.rev, &path, orig, opts);
                     let media = load_media(&path, opts, shown, || d.rev.clone(), |o| {
                         diff::commit(&root, d.parent.as_deref(), &d.rev, &path, orig, o)
-                    }, |rel, max, old| {
+                    }, |rel, old| {
                         let (rev, rel) = if old { (d.parent.as_deref()?, orig.unwrap_or(rel)) } else { (d.rev.as_str(), rel) };
-                        media::from_git(&root, &format!("{rev}:{rel}"), max)
+                        Some(media::Source::Git(root.clone(), format!("{rev}:{rel}")))
                     });
                     r.send(Event::Diff { key: DiffKey::Commit { sha: d.sha.clone(), path }, result, sizes: (None, None), media });
                 });
@@ -800,6 +800,9 @@ impl App {
             }
             Cmd::Tab(t) => {
                 if let Some(s) = &mut self.session {
+                    // Lo que sonaba deja de estar a la vista.
+                    s.changes.pane.hush();
+                    s.history.pane.hush();
                     s.show_tab(t);
                 }
                 self.sync_log();
@@ -1299,25 +1302,33 @@ fn shown(pane: &session::DiffPane, key: &DiffKey) -> Option<u64> {
     pane.preview.as_ref().filter(|_| pane.key.as_ref() == Some(key)).map(|p| p.stamp)
 }
 
-/// Prepara la vista previa fuera de la interfaz. `picture` recibe ruta, tamaño
-/// máximo y si se pide la versión anterior.
+/// Prepara la vista previa fuera de la interfaz. `source` recibe la ruta y
+/// si se pide la versión anterior.
 fn load_media(
     path: &str,
     opts: Options,
     shown: Option<u64>,
     version: impl Fn() -> String,
     diff: impl Fn(Options) -> crate::git::Result<diff::Diff>,
-    picture: impl Fn(&str, u32, bool) -> media::Side,
+    source: impl Fn(&str, bool) -> Option<media::Source>,
 ) -> Loaded {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut h = DefaultHasher::new();
-    let made = if media::is_image(path) {
+    let made = if media::is_image(path) || opts.preview && media::is_svg(path) {
         version().hash(&mut h);
         if shown == Some(h.finish()) {
             return Loaded::Same;
         }
-        let (old, new) = (picture(path, 1600, true), picture(path, 1600, false));
+        let get = |old| source(path, old).and_then(|s| media::image(s, 1600));
+        let (old, new) = (get(true), get(false));
         preview::Media::Images { old, new }
+    } else if media::is_video(path) || media::is_audio(path) {
+        version().hash(&mut h);
+        if shown == Some(h.finish()) {
+            return Loaded::Same;
+        }
+        let get = |old| source(path, old).and_then(media::clip);
+        preview::Media::Clips { video: media::is_video(path), old: get(true), new: get(false) }
     } else if opts.preview && markdown::is_markdown(path) {
         let Ok(d) = diff(Options { whole_file: true, ..Default::default() }) else { return Loaded::None };
         if d.binary || d.truncated {
@@ -1333,16 +1344,16 @@ fn load_media(
             // Un tope, para que un catálogo de capturas no llene la memoria.
             if let markdown::Kind::Picture { url, .. } = &r.kind
                 && pictures.len() < 24
-                && let Some(rel) = markdown::local_path(path, url).filter(|p| media::is_image(p))
+                && let Some(rel) = markdown::local_path(path, url).filter(|p| media::is_image(p) || media::is_svg(p))
             {
-                pictures.entry(url.clone()).or_insert_with(|| picture(&rel, 900, false));
+                pictures.entry(url.clone()).or_insert_with(|| source(&rel, false).and_then(|s| media::image(s, 900)));
             }
         }
         preview::Media::Markdown(preview::Doc { rows, pictures })
     } else {
         return Loaded::None;
     };
-    Loaded::New(Box::new(preview::Preview::new(made, h.finish())))
+    Loaded::New(Box::new(made), h.finish())
 }
 
 pub fn pending_text(op: Pending, conflicts: usize) -> String {
@@ -1372,5 +1383,7 @@ impl eframe::App for App {
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.cfg.sync();
         self.cfg.save();
+        self.session = None;
+        media::clean();
     }
 }

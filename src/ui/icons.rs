@@ -29,6 +29,8 @@ pub enum Icon {
     Gear,
     User,
     Trash,
+    Play,
+    Pause,
 }
 
 /// Dibuja el ícono centrado; el trazo se diseñó en una cuadrícula de 16×16.
@@ -142,6 +144,15 @@ pub fn draw(p: &Painter, center: Pos2, size: f32, icon: Icon, color: Color32) {
                 let a = std::f32::consts::TAU * i as f32 / 8.0;
                 let d = vec2(a.cos(), a.sin()) * k;
                 p.line_segment([at(8.0, 8.0) + d * 4.8, at(8.0, 8.0) + d * 6.8], s);
+            }
+        }
+        Icon::Play => {
+            let pts = vec![at(5.0, 3.0), at(13.0, 8.0), at(5.0, 13.0)];
+            p.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+        }
+        Icon::Pause => {
+            for x in [4.0, 9.0] {
+                p.rect_filled(Rect::from_min_max(at(x, 3.0), at(x + 3.0, 13.0)), 0.5, color);
             }
         }
         Icon::Trash => {

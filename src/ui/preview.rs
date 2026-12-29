@@ -1,9 +1,11 @@
 //! Vista previa de imágenes y Markdown.
 
+use super::icons::{self, Icon};
 use super::theme::{Palette, REGULAR, SEMIBOLD, fmt, pal};
 use super::widgets::{self, mono};
 use crate::markdown::{self, Change, Inline, Kind, Marker, Row};
-use crate::media::{Picture, Side};
+use crate::av::{self, Player};
+use crate::media::{self, Clip, ClipSide, Picture, Side};
 use egui::text::LayoutJob;
 use egui::{
     Align2, Color32, ColorImage, CursorIcon, FontId, Galley, Id, Pos2, Rect, Sense, Stroke, TextFormat, TextureHandle,
@@ -20,6 +22,7 @@ pub struct Doc {
 
 pub enum Media {
     Images { old: Side, new: Side },
+    Clips { video: bool, old: ClipSide, new: ClipSide },
     Markdown(Doc),
 }
 
@@ -30,6 +33,8 @@ pub struct Preview {
     pub stamp: u64,
     textures: HashMap<String, TextureHandle>,
     slide: Option<f32>,
+    /// Qué versión suena, y su reproductor.
+    player: Option<(&'static str, Player)>,
     /// Dónde empieza cada fila del documento, para el ancho indicado.
     tops: Vec<f32>,
     columns: HashMap<usize, Vec<f32>>,
@@ -38,13 +43,21 @@ pub struct Preview {
 
 impl Preview {
     pub fn new(media: Media, stamp: u64) -> Self {
-        Self { media, stamp, textures: HashMap::new(), slide: None, tops: Vec::new(), columns: HashMap::new(), width: 0.0 }
+        Self { media, stamp, textures: HashMap::new(), slide: None, player: None, tops: Vec::new(), columns: HashMap::new(), width: 0.0 }
     }
 
     pub fn show(&mut self, ui: &mut Ui, id: Id) {
         match &self.media {
             Media::Images { old, new } => images(ui, id, old, new, &mut self.textures, &mut self.slide),
+            Media::Clips { video: true, old, new } => videos(ui, id, old, new, &mut self.textures),
+            Media::Clips { old, new, .. } => audios(ui, id, old, new, &mut self.player),
             Media::Markdown(_) => self.document(ui, id),
+        }
+    }
+
+    pub fn hush(&self) {
+        if let Some((_, p)) = &self.player {
+            p.pause();
         }
     }
 
@@ -93,10 +106,12 @@ fn texture<'a>(ui: &Ui, map: &'a mut HashMap<String, TextureHandle>, key: &str, 
     })
 }
 
-/// Tamaño que cabe en `max` sin agrandar más allá del original.
+/// Tamaño que cabe en `max` sin perder nitidez.
 fn fit(p: &Picture, max: egui::Vec2) -> egui::Vec2 {
     let full = vec2(p.full.0 as f32, p.full.1 as f32);
-    let k = (max.x / full.x).min(max.y / full.y).min(1.0);
+    // Un vectorial llega dibujado más grande que sus medidas, y se puede ampliar.
+    let grow = (p.size[0] as f32 / full.x).max(1.0);
+    let k = (max.x / full.x).min(max.y / full.y).min(grow);
     (full * k).max(vec2(1.0, 1.0))
 }
 
@@ -176,6 +191,139 @@ fn images(ui: &mut Ui, id: Id, old: &Side, new: &Side, tex: &mut HashMap<String,
             }
             Err(e) => widgets::empty(ui, body, "Sin vista previa", e),
         }
+    }
+}
+
+// -------------------------------------------------------------- audio y video
+
+fn clock(s: f64) -> String {
+    let s = s.round() as u64;
+    let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
+    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+}
+
+fn clip_facts(c: &Clip) -> String {
+    let size = c.frame.as_ref().map(|f| format!("{} × {}", f.full.0, f.full.1));
+    let parts = [size, c.seconds.map(clock), Some(widgets::bytes(c.bytes))];
+    parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
+}
+
+type Shown<'a> = (&'static str, &'static str, &'a Result<Clip, String>, Color32);
+
+fn versions<'a>(old: &'a ClipSide, new: &'a ClipSide, p: &Palette) -> Vec<Shown<'a>> {
+    let all = [("Antes", "antes", old, p.del), ("Después", "después", new, p.add)];
+    all.into_iter().filter_map(|(t, k, s, c)| Some((t, k, s.as_ref()?, c))).collect()
+}
+
+/// Un fotograma por versión; el video completo lo abre el reproductor del usuario.
+fn videos(ui: &mut Ui, id: Id, old: &ClipSide, new: &ClipSide, tex: &mut HashMap<String, TextureHandle>) {
+    let p = pal(ui);
+    let area = ui.available_rect_before_wrap().shrink(14.0);
+    let sides = versions(old, new, p);
+    let n = sides.len().max(1) as f32;
+    let w = (area.width() - 14.0 * (n - 1.0)) / n;
+    for (i, (title, key, side, color)) in sides.into_iter().enumerate() {
+        let r = Rect::from_min_size(area.min + vec2(i as f32 * (w + 14.0), 0.0), vec2(w, area.height()));
+        let mut x = r.left();
+        if n > 1.0 {
+            x = widgets::text_at(ui, x, r.top() + 8.0, title, 12.5, SEMIBOLD, color, w) + 8.0;
+        }
+        let body = r.with_min_y(r.top() + 24.0);
+        let c = match side {
+            Ok(c) => c,
+            Err(e) => {
+                widgets::empty(ui, body, "Sin vista previa", e);
+                continue;
+            }
+        };
+        widgets::text_at(ui, x, r.top() + 8.0, &clip_facts(c), 12.0, REGULAR, p.dim, r.right() - x);
+        let size = c.frame.as_ref().map_or(vec2(w.min(420.0), w.min(420.0) * 0.56), |f| fit(f, body.size()));
+        let at = Rect::from_center_size(body.center(), size.min(body.size()));
+        match &c.frame {
+            Some(f) => {
+                let t = texture(ui, tex, key, f).clone();
+                ui.painter().image(t.id(), at, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            }
+            None => _ = ui.painter().rect_filled(at, 8.0, p.raised),
+        }
+        let resp = ui.interact(at, id.with(key), Sense::click());
+        widgets::label(&resp, egui::Role::Button, &format!("Reproducir {}", title.to_lowercase()));
+        let hot = resp.hovered() || resp.has_focus();
+        ui.painter().circle_filled(at.center(), 26.0, if hot { p.accent } else { Color32::from_black_alpha(170) });
+        let ink = if hot { p.on_accent } else { Color32::WHITE };
+        icons::draw(ui.painter(), at.center() + vec2(1.5, 0.0), 22.0, Icon::Play, ink);
+        if resp.on_hover_text("Abrir en tu reproductor").clicked() {
+            super::platform::open_default(&media::keep(c));
+        }
+    }
+}
+
+fn audios(ui: &mut Ui, id: Id, old: &ClipSide, new: &ClipSide, player: &mut Option<(&'static str, Player)>) {
+    let p = pal(ui);
+    let area = ui.available_rect_before_wrap().shrink(14.0);
+    let sides = versions(old, new, p);
+    let w = area.width().min(620.0);
+    for (i, (title, key, side, color)) in sides.iter().enumerate() {
+        let r = Rect::from_min_size(area.min + vec2(0.0, i as f32 * 92.0), vec2(w, 80.0));
+        ui.painter().rect(r, 10.0, p.bg, Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
+        let c = match side {
+            Ok(c) => c,
+            Err(e) => {
+                widgets::text_at(ui, r.left() + 16.0, r.center().y, &format!("{title}: {e}"), 13.0, REGULAR, p.dim, w - 32.0);
+                continue;
+            }
+        };
+        let live = player.as_ref().filter(|x| x.0 == *key).map(|x| &x.1);
+        let on = live.is_some_and(Player::playing);
+        let btn = Rect::from_center_size(pos2(r.left() + 38.0, r.center().y), vec2(44.0, 44.0));
+        let resp = ui.interact(btn, id.with(key), Sense::click());
+        let verb = if on { "Pausar" } else { "Reproducir" };
+        widgets::label(&resp, egui::Role::Button, &format!("{verb} {}", title.to_lowercase()));
+        let fill = if resp.hovered() || resp.has_focus() { p.accent_text } else { p.accent };
+        ui.painter().circle_filled(btn.center(), 22.0, fill);
+        icons::draw(ui.painter(), btn.center(), 18.0, if on { Icon::Pause } else { Icon::Play }, p.on_accent);
+
+        let x = r.left() + 74.0;
+        let mut tx = x;
+        if sides.len() > 1 {
+            tx = widgets::text_at(ui, x, r.top() + 24.0, title, 13.0, SEMIBOLD, *color, 100.0) + 8.0;
+        }
+        widgets::text_at(ui, tx, r.top() + 24.0, &clip_facts(c), 12.5, REGULAR, p.dim, r.right() - tx - 16.0);
+        let total = live.map(Player::seconds).or(c.seconds).unwrap_or(0.0);
+        if av::PLAYS && total > 0.0 {
+            let now = live.map_or(0.0, Player::time);
+            let bar = Rect::from_min_max(pos2(x, r.top() + 50.0), pos2(r.right() - 64.0, r.top() + 54.0));
+            let drag = ui.interact(bar.expand2(vec2(0.0, 9.0)), id.with((key, "barra")), Sense::click_and_drag());
+            widgets::label(&drag, egui::Role::Slider, "Posición");
+            ui.painter().rect_filled(bar, 2.0, p.line);
+            let at = bar.left() + bar.width() * (now / total).clamp(0.0, 1.0) as f32;
+            ui.painter().rect_filled(bar.with_max_x(at), 2.0, p.accent);
+            ui.painter().circle_filled(pos2(at, bar.center().y), 5.0, p.accent);
+            widgets::text_at(ui, bar.right() + 10.0, bar.center().y, &clock(now), 12.0, REGULAR, p.dim, 50.0);
+            if let (Some(l), Some(q)) = (live, drag.interact_pointer_pos()) {
+                l.seek(total * f64::from(((q.x - bar.left()) / bar.width()).clamp(0.0, 0.999)));
+            }
+        }
+        if on {
+            // Solo mientras suena: en pausa la app vuelve a quedar quieta.
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        if !resp.clicked() {
+            continue;
+        }
+        match live {
+            Some(l) if on => l.pause(),
+            Some(l) => l.play(),
+            None => match Player::open(&c.path) {
+                Some(l) => {
+                    l.play();
+                    *player = Some((*key, l));
+                }
+                // Formato que el sistema no reproduce aquí.
+                None => super::platform::open_default(&media::keep(c)),
+            },
+        }
+        ui.ctx().request_repaint();
     }
 }
 
@@ -342,7 +490,7 @@ fn row(
         }
         Kind::Picture { url, alt } => match (doc.pictures.get(url), tex) {
             (Some(Some(Ok(pic))), tex) => {
-                let size = fit(pic, vec2(w, 520.0));
+                let size = fit(pic, vec2(w.min(pic.full.0 as f32), 520.0));
                 if let Some(tex) = tex {
                     let r = Rect::from_min_size(pos2(x, at.y), size);
                     let t = texture(ui, tex, url, pic).clone();

@@ -2,6 +2,7 @@
 //!
 //! `git` es el motor (sin dependencias de interfaz) y `ui` la aplicación egui.
 
+pub mod av;
 pub mod cli;
 pub mod config;
 pub mod engine;

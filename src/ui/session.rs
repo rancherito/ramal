@@ -63,11 +63,19 @@ impl DiffPane {
         }
     }
 
+    pub fn hush(&mut self) {
+        if let Some(p) = &self.preview {
+            p.hush();
+        }
+    }
+
     pub fn show_media(&mut self, m: Loaded) {
         match m {
             Loaded::None => self.preview = None,
             Loaded::Same => {}
-            Loaded::New(p) => self.preview = Some(p),
+            // Dos lecturas cruzadas del mismo archivo: reemplazarla cortaría el audio.
+            Loaded::New(_, stamp) if self.preview.as_ref().is_some_and(|p| p.stamp == stamp) => {}
+            Loaded::New(m, stamp) => self.preview = Some(Box::new(Preview::new(*m, stamp))),
         }
     }
 

@@ -55,6 +55,18 @@ pub fn open_editor(editor: &str, root: &Path, path: &Path) -> Result<(), String>
     }
 }
 
+/// Abre un archivo en su aplicación predeterminada.
+pub fn open_default(path: &Path) {
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(windows) {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    let _ = spawn(Command::new(program).arg(path));
+}
+
 pub fn reveal(path: &Path) {
     let _ = if cfg!(target_os = "macos") {
         spawn(Command::new("open").arg("-R").arg(path))

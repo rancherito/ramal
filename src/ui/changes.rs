@@ -490,9 +490,9 @@ pub fn header(
             opts.ignore_space = !opts.ignore_space;
             cmds.push(Cmd::ReloadDiff);
         }
-        if crate::markdown::is_markdown(path) {
+        if crate::markdown::is_markdown(path) || crate::media::is_svg(path) {
             let b = Btn::new("Vista").kind(if opts.preview { Kind::Primary } else { Kind::Normal }).height(24.0);
-            let tip = if opts.preview { "Volver al código" } else { "Ver el documento con formato" };
+            let tip = if opts.preview { "Volver al código" } else { "Ver el resultado" };
             if b.show(ui).on_hover_text(tip).clicked() {
                 opts.preview = !opts.preview;
                 cmds.push(Cmd::ReloadDiff);

@@ -12,7 +12,7 @@ use crate::git::{GitError, Result};
 use crate::github::{Accounts, HostedRepo, LoginCode};
 use crate::config::Repo;
 use crate::repos::{Meta, Summary};
-use crate::ui::preview::Preview;
+use crate::ui::preview::Media;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -100,7 +100,8 @@ pub enum Loaded {
     None,
     /// El contenido es el mismo que ya está en pantalla.
     Same,
-    New(Box<Preview>),
+    /// Contenido y su huella. Es solo datos: la vista se arma en la interfaz.
+    New(Box<Media>, u64),
 }
 
 /// Qué hacer en la interfaz cuando una operación termina bien.

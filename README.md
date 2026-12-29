@@ -45,7 +45,9 @@ ramal push -r "web - docs"
 ## Vista previa
 
 Las imágenes (PNG, JPEG, GIF, WebP, BMP, ICO, TIFF) se comparan lado a lado o
-deslizando. En un `.md`, el botón «Vista» muestra el documento con lo agregado
+deslizando. De un video se ve un fotograma, con duración y medidas, y se abre en
+tu reproductor; el audio suena dentro de la app. Ambos usan AVFoundation: en
+Windows y Linux se abren en la aplicación predeterminada. Un `.svg` se dibuja con «Vista» (solo en macOS). En un `.md`, el botón «Vista» muestra el documento con lo agregado
 en verde y lo quitado en rojo. Nunca se descargan imágenes de internet.
 
 ## Ver antes de integrar
