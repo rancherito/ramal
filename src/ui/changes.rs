@@ -110,7 +110,24 @@ fn list(s: &mut Session, busy: bool, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
             1 => format!("{inc} de 1 archivo"),
             _ => format!("{inc} de {n} archivos"),
         };
-        widgets::text_at(ui, r.left() + 27.0, r.center().y, &text, 12.0, REGULAR, p.dim, r.width() - 30.0);
+        widgets::text_at(ui, r.left() + 27.0, r.center().y, &text, 12.0, REGULAR, p.dim, r.width() - 90.0);
+        let chosen = s.chosen();
+        if !chosen.is_empty() && !busy && s.status.pending.is_none() {
+            let n = chosen.len();
+            let at = Rect::from_min_max(pos2(r.right() - 58.0, r.top() - 1.0), r.max + vec2(0.0, 1.0));
+            let row = egui::Layout::right_to_left(egui::Align::Center);
+            ui.scope_builder(UiBuilder::new().max_rect(at).layout(row), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let tip = if n == 1 { "Descartar el archivo marcado".into() } else { format!("Descartar los {n} archivos marcados") };
+                if widgets::icon_btn(ui, Icon::Trash, &tip, false).clicked() {
+                    cmds.push(Cmd::Show(Box::new(discard_modal(chosen.clone()))));
+                }
+                let tip = if n == 1 { "Guardar en borrador el archivo marcado".into() } else { format!("Guardar en borrador los {n} archivos marcados") };
+                if s.status.head.is_some() && widgets::icon_btn(ui, Icon::Stash, &tip, false).clicked() {
+                    cmds.push(Cmd::Show(Box::new(Modal::Stash { name: String::new(), files: chosen })));
+                }
+            });
+        }
         if resp.clicked() {
             let paths: Vec<String> = shown.iter().map(|&i| s.status.files[i].path.clone()).collect();
             s.set_included(paths.iter().map(String::as_str), all != Tri::On);
@@ -270,7 +287,11 @@ fn row(s: &mut Session, shown: &[usize], n: usize, busy: bool, cmds: &mut Vec<Cm
             }
         }
         widgets::separator(ui);
-        let ok = !busy && group.iter().all(|x| !x.submodule && x.kind != FileKind::Conflicted);
+        let ok = !busy && s.status.pending.is_none() && group.iter().all(|x| !x.submodule && x.kind != FileKind::Conflicted);
+        let text = if many { format!("Guardar {} en borrador…", group.len()) } else { "Guardar en borrador…".into() };
+        if widgets::item(ui, &text, ok && s.status.head.is_some()) {
+            cmds.push(Cmd::Show(Box::new(Modal::Stash { name: String::new(), files: group.clone() })));
+        }
         let text = if many { format!("Descartar {} archivos…", group.len()) } else { "Descartar cambios…".into() };
         if widgets::danger_item(ui, &text, ok) {
             cmds.push(Cmd::Show(Box::new(discard_modal(group))));
@@ -281,7 +302,22 @@ fn row(s: &mut Session, shown: &[usize], n: usize, busy: bool, cmds: &mut Vec<Cm
 pub fn discard_modal(files: Vec<FileChange>) -> Modal {
     let body = match &files[..] {
         [f] => format!("{} volverá a como estaba en el último commit. Lo descartado queda en la Papelera.", f.path),
-        _ => format!("{} archivos volverán a como estaban en el último commit. Lo descartado queda en la Papelera.", files.len()),
+        _ => {
+            // Se nombran algunos: que se note si se coló uno que no tocaba.
+            let mut names: Vec<&str> = files.iter().take(6).map(|f| f.path.as_str()).collect();
+            let more = format!("y {} más", files.len() - names.len());
+            if files.len() > names.len() {
+                names.push(&more);
+            }
+            let new = files.iter().filter(|f| f.kind == FileKind::New).count();
+            let gone = match new {
+                0 => String::new(),
+                1 => " 1 es nuevo y desaparecerá de la carpeta.".into(),
+                _ => format!(" {new} son nuevos y desaparecerán de la carpeta."),
+            };
+            let n = files.len();
+            format!("{n} archivos completos volverán al último commit.{gone} Quedan en la Papelera.\n\n{}", names.join("\n"))
+        }
     };
     Modal::confirm("Descartar cambios", &body, "Descartar", Cmd::Discard(files))
 }
@@ -454,6 +490,14 @@ pub fn header(
             opts.ignore_space = !opts.ignore_space;
             cmds.push(Cmd::ReloadDiff);
         }
+        if crate::markdown::is_markdown(path) {
+            let b = Btn::new("Vista").kind(if opts.preview { Kind::Primary } else { Kind::Normal }).height(24.0);
+            let tip = if opts.preview { "Volver al código" } else { "Ver el documento con formato" };
+            if b.show(ui).on_hover_text(tip).clicked() {
+                opts.preview = !opts.preview;
+                cmds.push(Cmd::ReloadDiff);
+            }
+        }
         if let Some(d) = &pane.diff {
             ui.add_space(6.0);
             for (sign, n, c) in [("−", d.deleted, p.del), ("+", d.added, p.add)] {
@@ -481,6 +525,10 @@ pub fn body(ui: &mut Ui, pane: &mut DiffPane) -> Option<std::sync::Arc<crate::gi
     let r = ui.available_rect_before_wrap();
     if let Some(e) = &pane.error {
         widgets::empty(ui, r, "No se pudo leer el diff", e);
+        return None;
+    }
+    if let Some(p) = &mut pane.preview {
+        p.show(ui, egui::Id::unique(("vista previa", format!("{:?}", pane.key))));
         return None;
     }
     let d = pane.diff.clone()?;

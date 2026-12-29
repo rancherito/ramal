@@ -25,7 +25,7 @@ impl GitError {
         let d = self.detail.to_lowercase();
         let has = |s: &str| d.contains(s);
         Some(if has("would be overwritten by") {
-            "Tienes cambios locales que esta acción sobrescribiría. Haz commit o guárdalos en un stash."
+            "Tienes cambios locales que esta acción sobrescribiría. Haz commit o guárdalos en un borrador."
         } else if has("non-fast-forward") || has("fetch first") || has("[rejected]") || has("stale info") {
             "El remoto tiene commits que no tienes. Trae los cambios antes de enviar."
         } else if has("authentication failed") || has("could not read username") || has("permission denied (publickey") {

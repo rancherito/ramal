@@ -12,6 +12,7 @@ use crate::git::{GitError, Result};
 use crate::github::{Accounts, HostedRepo, LoginCode};
 use crate::config::Repo;
 use crate::repos::{Meta, Summary};
+use crate::ui::preview::Preview;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -74,7 +75,7 @@ pub enum Event {
     /// Commits por traer y archivos que chocarían (`None` si no se pudo comprobar).
     Incoming { result: Result<Page>, files: Vec<CommitFile>, conflicts: Option<Vec<String>> },
     Detail(Result<Detail>),
-    Diff { key: DiffKey, result: Result<Diff>, sizes: (Option<u64>, Option<u64>) },
+    Diff { key: DiffKey, result: Result<Diff>, sizes: (Option<u64>, Option<u64>), media: Loaded },
     Progress(Progress),
     Done { result: Result<Outcome> },
     BackgroundFetch(bool),
@@ -92,6 +93,14 @@ pub enum Event {
     Accounts(Accounts),
     Login(LoginCode),
     LoginDone(Result<()>),
+}
+
+/// Vista previa que acompaña a un diff.
+pub enum Loaded {
+    None,
+    /// El contenido es el mismo que ya está en pantalla.
+    Same,
+    New(Box<Preview>),
 }
 
 /// Qué hacer en la interfaz cuando una operación termina bien.

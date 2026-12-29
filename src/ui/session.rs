@@ -1,7 +1,8 @@
 //! Estado del repositorio abierto.
 
 use super::diffview::DiffView;
-use crate::engine::DiffKey;
+use super::preview::Preview;
+use crate::engine::{DiffKey, Loaded};
 use crate::git::GitError;
 use crate::git::diff::{Diff, Options};
 use crate::git::history::{Commit, CommitFile, Detail, Graph};
@@ -36,12 +37,14 @@ pub struct DiffPane {
     pub error: Option<String>,
     pub sizes: (Option<u64>, Option<u64>),
     pub view: DiffView,
+    pub preview: Option<Box<Preview>>,
 }
 
 impl DiffPane {
     pub fn receive(&mut self, key: DiffKey, result: Result<Diff, GitError>, sizes: (Option<u64>, Option<u64>)) {
         if self.key.as_ref() != Some(&key) {
             self.view.clear();
+            self.preview = None;
         }
         self.key = Some(key);
         self.sizes = sizes;
@@ -57,6 +60,14 @@ impl DiffPane {
                 self.diff = None;
                 self.error = Some(e.to_string());
             }
+        }
+    }
+
+    pub fn show_media(&mut self, m: Loaded) {
+        match m {
+            Loaded::None => self.preview = None,
+            Loaded::Same => {}
+            Loaded::New(p) => self.preview = Some(p),
         }
     }
 
@@ -253,6 +264,12 @@ impl Session {
 
     pub fn included(&self) -> usize {
         self.status.files.iter().filter(|f| includable(f) && !self.changes.excluded.contains(&f.path)).count()
+    }
+
+    /// Archivos marcados sobre los que se puede actuar en bloque.
+    pub fn chosen(&self) -> Vec<FileChange> {
+        let ok = |f: &&FileChange| !f.submodule && f.kind != FileKind::Conflicted && !self.changes.excluded.contains(&f.path);
+        self.status.files.iter().filter(ok).cloned().collect()
     }
 
     pub fn set_included<'a>(&mut self, paths: impl Iterator<Item = &'a str>, on: bool) {

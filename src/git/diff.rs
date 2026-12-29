@@ -238,6 +238,8 @@ pub fn changed_span(a: &str, b: &str) -> Option<std::ops::Range<usize>> {
 pub struct Options {
     pub ignore_space: bool,
     pub whole_file: bool,
+    /// Mostrar el documento con formato. No afecta al diff.
+    pub preview: bool,
 }
 
 impl Options {

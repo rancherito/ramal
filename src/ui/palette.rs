@@ -79,7 +79,7 @@ impl State {
                 add(Icon::Fetch, "Buscar cambios".into(), String::new(), Cmd::Fetch);
                 add(Icon::Pull, "Traer".into(), "⇧⌘L".into(), Cmd::Pull);
                 add(Icon::Push, "Enviar".into(), "⇧⌘P".into(), Cmd::Push { force: false });
-                add(Icon::Stash, "Guardar cambios en stash…".into(), String::new(), show(Modal::Stash(String::new())));
+                add(Icon::Stash, "Guardar todo en borrador…".into(), String::new(), show(Modal::Stash { name: String::new(), files: Vec::new() }));
                 add(Icon::Folder, "Abrir en el editor".into(), "⇧⌘E".into(), Cmd::OpenEditor(None));
                 add(Icon::Folder, "Abrir terminal aquí".into(), String::new(), Cmd::Terminal);
             }

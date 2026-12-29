@@ -155,7 +155,7 @@ fn menu(s: &Session, busy: bool, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
     row(ui, "Forzar envío…", "", st.published() && st.ahead > 0 && !busy, Cmd::Show(Box::new(force)));
     widgets::separator(ui);
     row(ui, "Nueva rama…", "⇧⌘N", !busy, Cmd::Show(Box::new(Modal::NewBranch { name: String::new(), from: None })));
-    row(ui, "Guardar cambios en stash…", "", !st.files.is_empty() && st.head.is_some() && !busy, Cmd::Show(Box::new(Modal::Stash(String::new()))));
+    row(ui, "Guardar todo en borrador…", "", !st.files.is_empty() && st.head.is_some() && !busy, Cmd::Show(Box::new(Modal::Stash { name: String::new(), files: Vec::new() })));
     row(ui, "Deshacer último commit", "", s.can_undo() && !busy, Cmd::UndoCommit);
     widgets::separator(ui);
     if let Some(w) = &s.web {

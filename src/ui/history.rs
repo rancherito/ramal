@@ -162,7 +162,7 @@ fn notice(s: &Session, ui: &mut Ui) {
         let n = s.history.arriving.iter().filter(|f| touched(s, f)).count();
         if n > 0 {
             let t = if n == 1 { "1 archivo que llega".into() } else { format!("{n} archivos que llegan") };
-            say(format!("Tienes cambios sin commit en {t}. Haz commit o stash antes de traer."), p.accent_text);
+            say(format!("Tienes cambios sin commit en {t}. Haz commit o guárdalos en borrador antes de traer."), p.accent_text);
         }
     });
 }

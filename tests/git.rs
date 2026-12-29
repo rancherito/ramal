@@ -407,6 +407,24 @@ fn remote_round_trip() {
 }
 
 #[test]
+fn draft_of_some_files_leaves_the_rest() {
+    let t = T::with(&[("a", "1\n"), ("b", "1\n"), ("sin tocar", "x\n"), ("borrado", "1\n")]);
+    t.put("a", "2\n");
+    t.put("b", "2\n");
+    t.put("nuevo [1]*.txt", "n\n");
+    t.put("otro nuevo", "o\n");
+    std::fs::remove_file(t.root().join("borrado")).unwrap();
+    let before = t.status().files;
+    let pick: Vec<_> = before.iter().filter(|f| ["a", "nuevo [1]*.txt", "borrado"].contains(&f.path.as_str())).cloned().collect();
+    ops::stash_files(t.root(), &pick, "parte").unwrap();
+    let left: Vec<_> = t.status().files.into_iter().map(|f| f.path).collect();
+    assert_eq!(left, ["b", "otro nuevo"]);
+    assert_eq!((t.get("a").as_str(), t.get("b").as_str()), ("1\n", "2\n"));
+    ops::stash_pop(t.root(), "stash@{0}").unwrap();
+    assert_eq!(t.status().files, before);
+}
+
+#[test]
 fn incoming_is_only_a_preview() {
     let a = T::with(&[("choca", "1\n"), ("libre", "1\n")]);
     let bare = a.dir.path().canonicalize().unwrap().join("r.git");

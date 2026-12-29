@@ -42,6 +42,12 @@ ramal commit -r "web - docs" -m "docs: corrige enlace" DEMOS.md
 ramal push -r "web - docs"
 ```
 
+## Vista previa
+
+Las imágenes (PNG, JPEG, GIF, WebP, BMP, ICO, TIFF) se comparan lado a lado o
+deslizando. En un `.md`, el botón «Vista» muestra el documento con lo agregado
+en verde y lo quitado en rojo. Nunca se descargan imágenes de internet.
+
 ## Ver antes de integrar
 
 Cuando el remoto tiene commits nuevos aparece la pestaña «Por traer» (⌘3): cada

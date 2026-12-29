@@ -33,7 +33,7 @@ fn rows(s: &Session) -> Vec<Row> {
         }
     }
     if !r.stashes.is_empty() {
-        v.push(Row::Section(2, "Stash", r.stashes.len()));
+        v.push(Row::Section(2, "Borradores", r.stashes.len()));
         if s.open_sections[2] {
             v.extend((0..r.stashes.len()).map(Row::Stash));
         }
@@ -234,7 +234,7 @@ fn stash(s: &Session, i: usize, busy: bool, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
     let (r, resp) = base(ui, false);
     // «On main: mensaje» → «mensaje».
     let name = st.message.split_once(": ").map_or(st.message.as_str(), |x| x.1);
-    widgets::label(&resp, Role::Button, &format!("Stash {name}"));
+    widgets::label(&resp, Role::Button, &format!("Borrador {name}"));
     let y = r.center().y;
     icons::draw(ui.painter(), pos2(r.left() + 14.0, y), 12.0, Icon::Stash, p.faint);
     widgets::text_at(ui, r.left() + 27.0, y, name, 13.0, REGULAR, p.dim, r.width() - 34.0);
@@ -245,9 +245,9 @@ fn stash(s: &Session, i: usize, busy: bool, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
         }
         if widgets::danger_item(ui, "Eliminar…", !busy) {
             cmds.push(Cmd::Show(Box::new(Modal::confirm(
-                "Eliminar stash",
+                "Eliminar borrador",
                 &format!("Se perderán los cambios guardados en «{name}»."),
-                "Eliminar stash",
+                "Eliminar borrador",
                 Cmd::StashDrop(st.id.clone()),
             ))));
         }

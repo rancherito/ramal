@@ -6,6 +6,7 @@ use super::icons::Icon;
 use super::{App, Cmd, palette, platform, repolist};
 use crate::config::{Config, Theme};
 use crate::git::{GitError, ops, refs};
+use crate::git::status::FileChange;
 use crate::github::Accounts;
 use egui::{Id, Key, Margin, Sense, Ui, vec2};
 use std::path::PathBuf;
@@ -16,7 +17,8 @@ pub enum Modal {
     NewBranch { name: String, from: Option<String> },
     RenameBranch { old: String, new: String },
     Tag { name: String, sha: String },
-    Stash(String),
+    /// Sin archivos, guarda todo.
+    Stash { name: String, files: Vec<FileChange> },
     AddRemote(String),
     Clone { url: String, dir: String, filter: String },
     Init { name: String, dir: String },
@@ -214,12 +216,18 @@ fn content(app: &mut App, m: &mut Modal, ui: &mut Ui) -> Flow {
             let valid = branch_field(ui, "Nombre", name);
             decide(buttons(ui, "Crear etiqueta", Kind::Primary, valid), || Cmd::Tag { name: name.clone(), sha: sha.clone() })
         }
-        Modal::Stash(msg) => {
-            title(ui, "Guardar cambios en stash");
-            dim(ui, "Todos tus cambios, también los archivos nuevos, se guardan aparte y la carpeta queda limpia.");
-            let r = field(ui, "Nombre (opcional)", "stash", msg, "");
+        Modal::Stash { name, files } => {
+            title(ui, "Guardar en borrador");
+            let what = match files.len() {
+                0 => "Todos tus cambios".to_owned(),
+                1 => format!("{} se guarda aparte", files[0].path),
+                n => format!("{n} archivos se guardan aparte"),
+            };
+            let tail = if files.is_empty() { " se guardan aparte y la carpeta queda limpia." } else { "; el resto sigue en tu carpeta." };
+            dim(ui, &format!("{what}{tail} Los recuperas desde Ramas, en Borradores."));
+            let r = field(ui, "Nombre (opcional)", "stash", name, "");
             focus_once(ui, &r);
-            decide(buttons(ui, "Guardar", Kind::Primary, true), || Cmd::StashPush(msg.trim().to_owned()))
+            decide(buttons(ui, "Guardar", Kind::Primary, true), || Cmd::StashPush(name.trim().to_owned(), files.clone()))
         }
         Modal::AddRemote(url) => {
             title(ui, "Conectar con un remoto");
@@ -242,7 +250,7 @@ fn content(app: &mut App, m: &mut Modal, ui: &mut Ui) -> Flow {
         }
         Modal::SwitchBlocked { name, remote } => {
             title(ui, "Tienes cambios que chocan");
-            dim(ui, &format!("Archivos que editaste son distintos en {name}. Puedo guardarlos en un stash y cambiar de rama; luego los recuperas desde el panel lateral."));
+            dim(ui, &format!("Archivos que editaste son distintos en {name}. Puedo guardarlos en un borrador y cambiar de rama; luego los recuperas desde el panel lateral."));
             decide(buttons(ui, "Guardar y cambiar", Kind::Primary, true), || Cmd::SwitchStashing {
                 name: name.clone(),
                 remote: *remote,

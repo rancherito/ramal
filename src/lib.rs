@@ -9,6 +9,8 @@ pub mod git;
 pub mod github;
 pub mod highlight;
 pub mod leveldb;
+pub mod markdown;
+pub mod media;
 pub mod repos;
 pub mod ui;
 pub mod watcher;

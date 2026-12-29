@@ -28,6 +28,7 @@ pub enum Icon {
     Tag,
     Gear,
     User,
+    Trash,
 }
 
 /// Dibuja el ícono centrado; el trazo se diseñó en una cuadrícula de 16×16.
@@ -142,6 +143,13 @@ pub fn draw(p: &Painter, center: Pos2, size: f32, icon: Icon, color: Color32) {
                 let d = vec2(a.cos(), a.sin()) * k;
                 p.line_segment([at(8.0, 8.0) + d * 4.8, at(8.0, 8.0) + d * 6.8], s);
             }
+        }
+        Icon::Trash => {
+            line(&[(2.8, 4.4), (13.2, 4.4)]);
+            line(&[(6.0, 4.2), (6.4, 2.2), (9.6, 2.2), (10.0, 4.2)]);
+            line(&[(4.0, 4.6), (4.8, 13.8), (11.2, 13.8), (12.0, 4.6)]);
+            line(&[(6.8, 7.0), (7.0, 11.4)]);
+            line(&[(9.2, 7.0), (9.0, 11.4)]);
         }
         Icon::User => {
             ring(8.0, 5.4, 2.8);

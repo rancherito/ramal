@@ -197,6 +197,7 @@ impl eframe::App for Driver {
 }
 
 fn main() -> eframe::Result {
+    ramal::media::serve();
     let a: Vec<String> = std::env::args().collect();
     let repo = (a[1] != "-").then(|| PathBuf::from(&a[1]));
     let steps = std::fs::read_to_string(&a[3]).unwrap();

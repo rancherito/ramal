@@ -289,6 +289,15 @@ pub fn stash_push(root: &Path, message: &str) -> Result<()> {
     cmd::write(root, &a).map(drop)
 }
 
+/// Guarda solo algunos archivos; el resto de cambios sigue en la carpeta.
+pub fn stash_files(root: &Path, files: &[FileChange], message: &str) -> Result<()> {
+    let mut a = vec!["stash", "push", "-q", "--include-untracked"];
+    if !message.is_empty() {
+        a.extend(["-m", message]);
+    }
+    with_stdin_paths(root, &a, files.iter().flat_map(both_paths))
+}
+
 pub fn stash_pop(root: &Path, id: &str) -> Result<()> {
     cmd::write(root, &["stash", "pop", "-q", id]).map(drop)
 }

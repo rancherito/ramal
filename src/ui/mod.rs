@@ -7,6 +7,7 @@ pub mod icons;
 pub mod modals;
 pub mod palette;
 pub mod platform;
+pub mod preview;
 pub mod repolist;
 pub mod session;
 pub mod sidebar;
@@ -15,7 +16,7 @@ pub mod topbar;
 pub mod widgets;
 
 use crate::config::{Config, Repo, Theme};
-use crate::engine::{DiffKey, Engine, Event, LaneId, Outcome};
+use crate::engine::{DiffKey, Engine, Loaded, Event, LaneId, Outcome};
 use crate::git::cmd::{Cancel, Progress};
 use crate::git::diff::{self, Options};
 use crate::git::ops::{self, Push, Side};
@@ -23,6 +24,8 @@ use crate::git::refs::Refs;
 use crate::git::status::{self, FileChange, Pending, RepoInfo};
 use crate::git::{GitError, history as log};
 use crate::github::{self, Accounts, HostedRepo, LoginCode};
+use crate::markdown;
+use crate::media;
 use crate::repos::{self, Meta, Summary};
 use crate::watcher::{self, RepoWatcher};
 use egui::{CentralPanel, Frame, Id, Key, KeyboardShortcut, Modifiers, Panel, Ui};
@@ -68,7 +71,7 @@ pub enum Cmd {
     Revert(String, bool),
     CherryPick(String, bool),
     Tag { name: String, sha: String },
-    StashPush(String),
+    StashPush(String, Vec<FileChange>),
     StashPop(String),
     StashDrop(String),
     Fetch,
@@ -192,7 +195,7 @@ impl App {
             cmds: Vec::new(),
             hosted: None,
             identity: Default::default(),
-            opts: Options { ignore_space: cfg.ignore_space, whole_file: false },
+            opts: Options { ignore_space: cfg.ignore_space, ..Default::default() },
             focused: true,
             repos: HashMap::new(),
             repos_at: None,
@@ -302,19 +305,39 @@ impl App {
             Tab::Changes => {
                 let Some(f) = s.selected_file().cloned() else { return };
                 let unborn = s.status.head.is_none();
+                let shown = shown(&s.changes.pane, &DiffKey::Worktree { path: f.path.clone() });
                 self.eng.run(LaneId::Diff, s.id, move |r| {
                     let result = diff::worktree(&root, &f, unborn, opts);
                     let binary = result.as_ref().is_ok_and(|d| d.binary);
                     let sizes = if binary { diff::sizes(&root, &f) } else { (None, None) };
-                    r.send(Event::Diff { key: DiffKey::Worktree { path: f.path }, result, sizes });
+                    let media = load_media(&f.path, opts, shown, || {
+                        // Tamaño y fecha bastan para saber si cambió en disco.
+                        let m = std::fs::metadata(root.join(&f.path)).ok();
+                        format!("{:?}", m.map(|m| (m.len(), m.modified().ok())))
+                    }, |o| diff::worktree(&root, &f, unborn, o), |rel, max, old| {
+                        if old {
+                            let from = f.orig.as_deref().unwrap_or(rel);
+                            if f.kind == status::FileKind::New { None } else { media::from_git(&root, &format!("HEAD:{from}"), max) }
+                        } else {
+                            media::from_disk(&root, rel, max)
+                        }
+                    });
+                    r.send(Event::Diff { key: DiffKey::Worktree { path: f.path }, result, sizes, media });
                 });
             }
             Tab::History | Tab::Incoming => {
                 let (Some(d), Some(path)) = (s.history.detail.clone(), s.history.file.clone()) else { return };
+                let shown = shown(&s.history.pane, &DiffKey::Commit { sha: d.sha.clone(), path: path.clone() });
                 self.eng.run(LaneId::Diff, s.id, move |r| {
                     let orig = d.files.iter().find(|f| f.path == path).and_then(|f| f.orig.as_deref());
                     let result = diff::commit(&root, d.parent.as_deref(), &d.rev, &path, orig, opts);
-                    r.send(Event::Diff { key: DiffKey::Commit { sha: d.sha.clone(), path }, result, sizes: (None, None) });
+                    let media = load_media(&path, opts, shown, || d.rev.clone(), |o| {
+                        diff::commit(&root, d.parent.as_deref(), &d.rev, &path, orig, o)
+                    }, |rel, max, old| {
+                        let (rev, rel) = if old { (d.parent.as_deref()?, orig.unwrap_or(rel)) } else { (d.rev.as_str(), rel) };
+                        media::from_git(&root, &format!("{rev}:{rel}"), max)
+                    });
+                    r.send(Event::Diff { key: DiffKey::Commit { sha: d.sha.clone(), path }, result, sizes: (None, None), media });
                 });
             }
         }
@@ -563,16 +586,18 @@ impl App {
                 self.load_diff();
             }
             Event::Detail(Err(e)) => self.fail(e),
-            Event::Diff { key, result, sizes } => match &key {
+            Event::Diff { key, result, sizes, media } => match &key {
                 DiffKey::Worktree { path } => {
                     if s.changes.selected.as_deref() == Some(path) {
                         s.receive_worktree_diff(path.clone(), result, sizes, self.opts);
+                        s.changes.pane.show_media(media);
                     }
                 }
                 DiffKey::Commit { sha, path } => {
                     let h = &mut s.history;
                     if h.selected.as_deref() == Some(sha) && h.file.as_deref() == Some(path) {
                         h.pane.receive(key, result, sizes);
+                        h.pane.show_media(media);
                     }
                 }
             },
@@ -864,7 +889,7 @@ impl App {
                 let from = self.session.as_ref().map(Session::branch_label).unwrap_or_default();
                 self.op("Guardando y cambiando de rama", move |i| {
                     ops::switch_stashing(&i.root, &from, &name, remote)
-                        .map(|()| Outcome::Toast(format!("Tus cambios de {from} quedaron en el stash")))
+                        .map(|()| Outcome::Toast(format!("Tus cambios de {from} quedaron en un borrador")))
                 });
             }
             Cmd::CreateBranch { name, from } => {
@@ -888,11 +913,12 @@ impl App {
             Cmd::Tag { name, sha } => self.op("Creando etiqueta", move |i| {
                 ops::tag(&i.root, &name, &sha).map(|()| Outcome::Toast(format!("Etiqueta {name} creada")))
             }),
-            Cmd::StashPush(m) => self.op("Guardando en el stash", move |i| {
-                ops::stash_push(&i.root, &m).map(|()| Outcome::Toast("Cambios guardados en el stash".into()))
+            Cmd::StashPush(m, files) => self.op("Guardando en borrador", move |i| {
+                let done = if files.is_empty() { ops::stash_push(&i.root, &m) } else { ops::stash_files(&i.root, &files, &m) };
+                done.map(|()| Outcome::Toast("Guardado en Borradores".into()))
             }),
             Cmd::StashPop(id) => self.op("Recuperando cambios", move |i| {
-                ops::stash_pop(&i.root, &id).map(|()| Outcome::Toast("Cambios recuperados del stash".into()))
+                ops::stash_pop(&i.root, &id).map(|()| Outcome::Toast("Borrador recuperado".into()))
             }),
             Cmd::StashDrop(id) => self.op("Eliminando stash", move |i| quiet(ops::stash_drop(&i.root, &id))),
             Cmd::Fetch => {
@@ -1266,6 +1292,57 @@ impl App {
             ctx.request_repaint();
         }
     }
+}
+
+/// Lo que ya está en pantalla para ese archivo, si lo hay.
+fn shown(pane: &session::DiffPane, key: &DiffKey) -> Option<u64> {
+    pane.preview.as_ref().filter(|_| pane.key.as_ref() == Some(key)).map(|p| p.stamp)
+}
+
+/// Prepara la vista previa fuera de la interfaz. `picture` recibe ruta, tamaño
+/// máximo y si se pide la versión anterior.
+fn load_media(
+    path: &str,
+    opts: Options,
+    shown: Option<u64>,
+    version: impl Fn() -> String,
+    diff: impl Fn(Options) -> crate::git::Result<diff::Diff>,
+    picture: impl Fn(&str, u32, bool) -> media::Side,
+) -> Loaded {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    let made = if media::is_image(path) {
+        version().hash(&mut h);
+        if shown == Some(h.finish()) {
+            return Loaded::Same;
+        }
+        let (old, new) = (picture(path, 1600, true), picture(path, 1600, false));
+        preview::Media::Images { old, new }
+    } else if opts.preview && markdown::is_markdown(path) {
+        let Ok(d) = diff(Options { whole_file: true, ..Default::default() }) else { return Loaded::None };
+        if d.binary || d.truncated {
+            return Loaded::None;
+        }
+        (0..d.lines.len()).for_each(|i| (d.lines[i].kind, d.text(i)).hash(&mut h));
+        if shown == Some(h.finish()) {
+            return Loaded::Same;
+        }
+        let rows = markdown::compare(&d);
+        let mut pictures = HashMap::new();
+        for r in &rows {
+            // Un tope, para que un catálogo de capturas no llene la memoria.
+            if let markdown::Kind::Picture { url, .. } = &r.kind
+                && pictures.len() < 24
+                && let Some(rel) = markdown::local_path(path, url).filter(|p| media::is_image(p))
+            {
+                pictures.entry(url.clone()).or_insert_with(|| picture(&rel, 900, false));
+            }
+        }
+        preview::Media::Markdown(preview::Doc { rows, pictures })
+    } else {
+        return Loaded::None;
+    };
+    Loaded::New(Box::new(preview::Preview::new(made, h.finish())))
 }
 
 pub fn pending_text(op: Pending, conflicts: usize) -> String {
