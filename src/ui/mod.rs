@@ -18,6 +18,7 @@ pub mod topbar;
 pub mod widgets;
 
 use crate::ai::{self, Written};
+use crate::bulk::{self, Found, Stop};
 use crate::config::{Config, Damage, Repo, Theme};
 use crate::engine::{DiffKey, Engine, Loaded, Event, LaneId, Outcome};
 use crate::git::cmd::{Cancel, Progress};
@@ -144,7 +145,7 @@ pub struct Known {
 pub struct FetchAll {
     pub done: usize,
     pub total: usize,
-    cancel: Arc<Vec<Cancel>>,
+    stop: Arc<Stop>,
 }
 
 /// Consulta de fondo en curso.
@@ -536,6 +537,8 @@ impl App {
             Event::FetchDone(failed) => {
                 self.fetch_all = None;
                 self.fetched_all(failed);
+                // Los que no cambiaron en el remoto pueden haber cambiado aquí.
+                self.load_repos();
                 return;
             }
             Event::Imported(r) => {
@@ -895,17 +898,17 @@ impl App {
         if paths.is_empty() {
             return;
         }
-        let cancel: Arc<Vec<Cancel>> = Arc::new(paths.iter().map(|_| Cancel::default()).collect());
-        self.fetch_all = Some(FetchAll { done: 0, total: paths.len(), cancel: cancel.clone() });
+        let stop = Arc::new(Stop::default());
+        self.fetch_all = Some(FetchAll { done: 0, total: paths.len(), stop: stop.clone() });
         let wait: Vec<_> = self.quiet.values().map(|q| (q.cancel.cancel(), q.done.clone()).1).collect();
         self.eng.run(LaneId::Sync, 0, move |r| {
             settle(&wait);
             let failed = std::sync::Mutex::new(Vec::new());
-            repos::for_each(&paths, 6, |i, p| {
-                match repos::fetch(p, &cancel[i]) {
-                    Some(Err(e)) => failed.lock().unwrap().push((p.clone(), e)),
-                    Some(Ok(())) => r.send(Event::Summary(p.clone(), repos::summary(p))),
-                    None => {}
+            bulk::fetch(&paths, &stop, |i, found| {
+                match found {
+                    Found::Failed(e) => failed.lock().unwrap().push((paths[i].clone(), e)),
+                    Found::Fetched => r.send(Event::Summary(paths[i].clone(), repos::summary(&paths[i]))),
+                    Found::Same | Found::NoRemote => {}
                 }
                 r.send(Event::FetchStep);
             });
@@ -1224,7 +1227,7 @@ impl App {
             Cmd::FetchAll => self.start_fetch_all(),
             Cmd::CancelFetchAll => {
                 if let Some(f) = &self.fetch_all {
-                    f.cancel.iter().for_each(Cancel::cancel);
+                    f.stop.cancel();
                 }
             }
             Cmd::OpenWith(p, t) => match t {

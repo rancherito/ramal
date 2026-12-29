@@ -72,9 +72,13 @@ pub fn decide(f: &Facts) -> Next {
 /// El fallo es de la conexión, no de este repositorio.
 pub fn is_network(detail: &str) -> bool {
     let d = detail.to_lowercase();
-    ["could not resolve", "timed out", "network is unreachable", "no route to host", "could not connect", "network is down"]
-        .iter()
-        .any(|p| d.contains(p))
+    let signs = [
+        "could not resolve host", "could not resolve proxy", "timed out", "network is unreachable", "no route to host",
+        "could not connect", "network is down",
+        // Así lo dice `gh`.
+        "dial tcp", "error connecting to",
+    ];
+    signs.iter().any(|p| d.contains(p))
 }
 
 #[cfg(test)]
@@ -120,6 +124,9 @@ mod tests {
     #[test]
     fn tells_network_from_repository() {
         assert!(is_network("ssh: Could not resolve hostname github.com"));
+        assert!(is_network("error connecting to api.github.com\ncheck your internet connection"));
+        assert!(is_network("Post \"https://api.github.com/graphql\": dial tcp: lookup api.github.com: no such host"));
         assert!(!is_network("ERROR: Repository not found."));
+        assert!(!is_network("Could not resolve to a Repository with the name 'a/b'."));
     }
 }

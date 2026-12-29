@@ -95,6 +95,7 @@ github.com. Ramal no ve la contraseña ni guarda el token.
 - `src/github.rs`: cuenta, a través de `gh`.
 - `src/watcher.rs`: detecta cambios en disco; en reposo no se ejecuta nada.
 - `src/desktop.rs`: ocultarse, menú y Dock.
+- `src/bulk.rs`: buscar cambios en muchos repositorios. Pregunta a GitHub por lotes dónde está cada rama y solo trae lo que cambió; lo demás usa `git fetch`.
 - `src/ai.rs`: mensaje de commit escrito por Claude Code o Codex. Usa la cuenta que ya tengan, sin herramientas ni los ajustes de la terminal, y no envía nada si hay credenciales.
 - `src/ui/logo.rs`: la marca, con las mismas formas que `scripts/icon.py`.
 - `src/ui/splash.rs`: animación al abrir, con el mesh de Suite portado a OpenGL.

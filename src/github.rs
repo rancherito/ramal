@@ -9,6 +9,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 const HOST: &str = "github.com";
 
@@ -134,6 +135,25 @@ pub struct HostedRepo {
     pub name: String,
     pub url: String,
     pub private: bool,
+}
+
+/// Hay `gh` y una sesión que sirve para consultar la API.
+pub fn signed_in() -> bool {
+    exe().is_some() && gh(&["auth", "token", "--hostname", HOST]).is_ok_and(|mut c| {
+        // Solo importa si hay token: su valor no se lee.
+        c.stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    })
+}
+
+/// Consulta GraphQL. Con respuestas parciales `gh` termina en error, pero trae
+/// los datos que sí obtuvo.
+pub fn graphql(query: &str, limit: Duration, cancel: &Cancel) -> Result<serde_json::Value> {
+    let body = serde_json::json!({ "query": query }).to_string();
+    let o = cmd::talk(gh(&["api", "graphql", "--hostname", HOST, "--input", "-"])?, &body, limit, cancel)?;
+    match serde_json::from_str::<serde_json::Value>(&o.out) {
+        Ok(v) if v["data"].is_object() => Ok(v),
+        _ => Err(GitError::new(if o.err.is_empty() { o.out } else { o.err })),
+    }
 }
 
 /// Repositorios que la cuenta activa puede ver, los más recientes primero.

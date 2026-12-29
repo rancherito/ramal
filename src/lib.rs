@@ -4,6 +4,7 @@
 
 pub mod ai;
 pub mod av;
+pub mod bulk;
 pub mod cli;
 pub mod config;
 pub mod desktop;

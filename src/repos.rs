@@ -97,6 +97,12 @@ pub fn summary(root: &Path) -> Summary {
     }
 }
 
+/// Commits por traer. Mucho más barato que `summary`: no mira los archivos.
+pub fn behind(root: &Path) -> u32 {
+    let n = cmd::read_text(root, &["rev-list", "--count", "HEAD..@{upstream}"]);
+    n.ok().and_then(|n| n.parse().ok()).unwrap_or(0)
+}
+
 /// Reparte el trabajo entre unos pocos hilos. `f` se llama una vez por elemento.
 pub fn for_each<T: Sync>(items: &[T], threads: usize, f: impl Fn(usize, &T) + Sync) {
     let next = AtomicUsize::new(0);
@@ -122,7 +128,7 @@ pub fn remote_name(root: &Path) -> Option<String> {
     list.lines().find(|r| *r == "origin").or_else(|| list.lines().next()).map(str::to_owned)
 }
 
-/// Busca cambios en el remoto de un repositorio. `None` si no tiene remoto.
+/// Consulta completa de un solo repositorio, con sus tags. `None` si no tiene remoto.
 pub fn fetch(root: &Path, cancel: &Cancel) -> Option<Result<()>> {
     let remote = remote_name(root)?;
     Some(ops::fetch(root, &remote, cancel, |_| {}))

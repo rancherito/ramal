@@ -4,6 +4,7 @@
 //! 1 si falla la operación, 2 si el comando está mal escrito y 3 si es algo
 //! difícil de revertir y falta `--yes`. Nunca pregunta.
 
+use crate::bulk::{self, Found, Stop};
 use crate::config::{Config, Repo};
 use crate::git::cmd::Cancel;
 use crate::git::diff::{self, Options};
@@ -940,41 +941,46 @@ fn list(cfg: &Config, a: &Args) -> Value {
     out.into_inner().unwrap().into_iter().filter(|v| !v.is_null()).collect()
 }
 
-fn fetch_all(cfg: &Config) -> Value {
-    let out = Mutex::new((Vec::new(), Vec::new()));
-    repos::for_each(&cfg.repos, 6, |_, r| {
-        if !r.path.is_dir() {
-            return;
-        }
-        match repos::fetch(&r.path, &Cancel::default()) {
-            Some(Err(e)) => out.lock().unwrap().1.push(json!({"repo": r.label(), "error": e.detail})),
-            _ => {
-                let s = repos::summary(&r.path);
-                if s.behind > 0 {
-                    out.lock().unwrap().0.push(json!({"repo": r.label(), "behind": s.behind}));
-                }
-            }
+/// Busca cambios en todos los que siguen en disco. Devuelve sus fallos y cuántos trajeron algo.
+fn check_all(cfg: &Config) -> (Vec<&Repo>, Vec<Value>, usize) {
+    let all: Vec<&Repo> = cfg.repos.iter().filter(|r| r.path.is_dir()).collect();
+    let paths: Vec<PathBuf> = all.iter().map(|r| r.path.clone()).collect();
+    let state = Mutex::new((vec![false; all.len()], Vec::new(), 0));
+    bulk::fetch(&paths, &Stop::default(), |i, found| {
+        let mut s = state.lock().unwrap();
+        s.2 += usize::from(matches!(found, Found::Fetched));
+        match bulk::result(found) {
+            Some(Err(e)) => s.1.push(json!({"repo": all[i].label(), "error": e.detail})),
+            Some(Ok(())) => s.0[i] = true,
+            None => {}
         }
     });
-    let (behind, failed) = out.into_inner().unwrap();
-    json!({"behind": behind, "failed": failed})
+    let (ok, failed, fetched) = state.into_inner().unwrap();
+    (all.into_iter().zip(ok).filter(|x| x.1).map(|x| x.0).collect(), failed, fetched)
+}
+
+fn fetch_all(cfg: &Config) -> Value {
+    let (ok, failed, fetched) = check_all(cfg);
+    let behind = Mutex::new(vec![Value::Null; ok.len()]);
+    repos::for_each(&ok, 8, |i, r| {
+        let n = repos::behind(&r.path);
+        if n > 0 {
+            behind.lock().unwrap()[i] = json!({"repo": r.label(), "behind": n});
+        }
+    });
+    let behind: Vec<Value> = behind.into_inner().unwrap().into_iter().filter(|v| !v.is_null()).collect();
+    json!({"checked": ok.len(), "fetched": fetched, "behind": behind, "failed": failed})
 }
 
 /// Adelanta los repositorios atrasados que no tienen nada propio pendiente.
 fn pull_all(cfg: &Config) -> Value {
-    let out = Mutex::new((Vec::new(), Vec::new(), Vec::new()));
-    repos::for_each(&cfg.repos, 6, |_, r| {
-        if !r.path.is_dir() {
+    let (ok, failed, _) = check_all(cfg);
+    let out = Mutex::new((Vec::new(), Vec::new(), failed));
+    repos::for_each(&ok, 6, |_, r| {
+        if repos::behind(&r.path) == 0 {
             return;
-        }
-        let failed = |e: GitError| out.lock().unwrap().2.push(json!({"repo": r.label(), "error": e.detail}));
-        if let Some(Err(e)) = repos::fetch(&r.path, &Cancel::default()) {
-            return failed(e);
         }
         let s = repos::summary(&r.path);
-        if s.behind == 0 {
-            return;
-        }
         let why = match (s.changes, s.ahead) {
             (0, 0) => None,
             (0, _) => Some("tiene commits sin enviar"),
@@ -983,7 +989,7 @@ fn pull_all(cfg: &Config) -> Value {
         match why.map_or_else(|| ops::fast_forward(&r.path).map(|()| None), |w| Ok(Some(w))) {
             Ok(None) => out.lock().unwrap().0.push(json!({"repo": r.label(), "commits": s.behind})),
             Ok(Some(w)) => out.lock().unwrap().1.push(json!({"repo": r.label(), "behind": s.behind, "reason": w})),
-            Err(e) => failed(e),
+            Err(e) => out.lock().unwrap().2.push(json!({"repo": r.label(), "error": e.detail})),
         }
     });
     let (updated, skipped, failed) = out.into_inner().unwrap();
