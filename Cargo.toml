@@ -15,7 +15,7 @@ name = "ramal"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "accesskit", "x11", "wayland"] }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "accesskit", "clipboard", "links", "x11", "wayland"] }
 egui = { version = "0.38", default-features = false }
 memmap2 = "0.9"
 notify = "9"
