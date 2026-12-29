@@ -50,6 +50,14 @@ tu reproductor; el audio suena dentro de la app. Ambos usan AVFoundation: en
 Windows y Linux se abren en la aplicación predeterminada. Un `.svg` se dibuja con «Vista» (solo en macOS). En un `.md`, el botón «Vista» muestra el documento con lo agregado
 en verde y lo quitado en rojo. Nunca se descargan imágenes de internet.
 
+## Credenciales
+
+Antes de cada commit se revisa lo que se agrega: contraseñas, tokens conocidos,
+claves privadas, direcciones con clave y archivos como `.env`. Si hay algo, Ramal
+dice el archivo y la línea, nunca el valor, y deja quitarlo o seguir. Desde la
+línea de comandos el commit falla, salvo con `--allow-secrets`. Es una ayuda, no
+una garantía: no reconoce todas las formas de guardar una clave.
+
 ## Ver antes de integrar
 
 Cuando el remoto tiene commits nuevos aparece la pestaña «Por traer» (⌘3): cada

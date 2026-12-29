@@ -8,6 +8,7 @@ use crate::config::{Config, Theme};
 use crate::git::{GitError, ops, refs};
 use crate::git::status::FileChange;
 use crate::github::Accounts;
+use crate::secrets::Finding;
 use egui::{Id, Key, Margin, Sense, Ui, vec2};
 use std::path::PathBuf;
 
@@ -30,6 +31,7 @@ pub enum Modal {
     /// Repositorios encontrados en una carpeta, y si se agregan.
     Found(Vec<(PathBuf, bool)>),
     Account,
+    Secrets(Vec<Finding>),
     Publish { name: String, owner: String, owners: Vec<String>, private: bool },
 }
 
@@ -103,7 +105,7 @@ fn focus_once(ui: &Ui, r: &egui::Response) {
     }
 }
 
-/// Botones del pie. Enter confirma si `ok`.
+/// Botones del pie. Enter confirma si `ok`, salvo en lo que no tiene vuelta fácil.
 fn buttons(ui: &mut Ui, action: &str, kind: Kind, ok: bool) -> Option<bool> {
     ui.add_space(12.0);
     let mut out = None;
@@ -115,7 +117,7 @@ fn buttons(ui: &mut Ui, action: &str, kind: Kind, ok: bool) -> Option<bool> {
             out = Some(false);
         }
     });
-    if ok && ui.input(|i| i.key_pressed(Key::Enter)) {
+    if ok && kind != Kind::Danger && ui.input(|i| i.key_pressed(Key::Enter)) {
         out = Some(true);
     }
     out
@@ -136,7 +138,7 @@ fn branch_field(ui: &mut Ui, label: &str, name: &mut String) -> bool {
     if r.changed() {
         *name = name.replace(' ', "-");
     }
-    !name.is_empty() && ops::valid_branch_name(&std::env::temp_dir(), name)
+    ops::valid_branch_name(name)
 }
 
 fn dir_field(ui: &mut Ui, dir: &mut String) {
@@ -160,7 +162,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         return;
     };
     let width = match m {
-        Modal::Clone { .. } | Modal::ErrorDetail(_) | Modal::Found(_) => 560.0,
+        Modal::Clone { .. } | Modal::ErrorDetail(_) | Modal::Found(_) | Modal::Secrets(_) => 560.0,
         Modal::Settings { .. } => 460.0,
         _ => 420.0,
     };
@@ -262,7 +264,7 @@ fn content(app: &mut App, m: &mut Modal, ui: &mut Ui) -> Flow {
             decide(buttons(ui, "Crear repositorio aquí", Kind::Primary, true), || Cmd::Init(path.clone()))
         }
         Modal::ErrorDetail(e) => {
-            title(ui, "Respuesta de Git");
+            title(ui, "Detalle");
             if let Some(f) = e.friendly() {
                 dim(ui, f);
                 ui.add_space(6.0);
@@ -292,6 +294,7 @@ fn content(app: &mut App, m: &mut Modal, ui: &mut Ui) -> Flow {
         }
         Modal::Found(items) => found(items, ui),
         Modal::Account => account(app, ui),
+        Modal::Secrets(found) => secrets(found, ui),
         Modal::Publish { name, owner, owners, private } => {
             title(ui, "Publicar en GitHub");
             dim(ui, "Se creará el repositorio y se enviará tu rama actual.");
@@ -325,6 +328,46 @@ fn content(app: &mut App, m: &mut Modal, ui: &mut Ui) -> Flow {
             })
         }
     }
+}
+
+/// Dice dónde está cada una, nunca su valor.
+fn secrets(found: &[Finding], ui: &mut Ui) -> Flow {
+    let p = pal(ui);
+    let mut paths: Vec<String> = found.iter().map(|f| f.path.clone()).collect();
+    paths.dedup();
+    title(ui, "Este commit parece incluir credenciales");
+    dim(ui, "Una vez enviadas quedan en el historial, aunque luego borres el archivo. Revisa antes de seguir.");
+    ui.add_space(6.0);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    egui::ScrollArea::vertical().max_height(234.0).auto_shrink([false, true]).show_rows(ui, 26.0, found.len(), |ui, range| {
+        for f in &found[range] {
+            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+            let place = if f.line > 0 { format!("línea {}, {}", f.line, f.what) } else { f.what.to_owned() };
+            widgets::label(&resp, egui::Role::ListItem, &format!("{}, {place}", f.path));
+            let y = r.center().y;
+            let name = f.path.rsplit('/').next().unwrap_or(&f.path);
+            let x = widgets::text_at(ui, r.left() + 4.0, y, name, 13.0, 460.0, p.text, r.width() * 0.55);
+            widgets::text_at(ui, x + 10.0, y, &place, 12.5, 400.0, p.accent_text, r.right() - x - 14.0);
+            resp.on_hover_text(&f.path);
+        }
+    });
+    ui.spacing_mut().item_spacing.y = 6.0;
+    ui.add_space(12.0);
+    let mut flow = Flow::Keep;
+    let text = if paths.len() == 1 { "Quitar ese archivo".to_owned() } else { format!("Quitar esos {} archivos", paths.len()) };
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+        let quit = Btn::new(&text).kind(Kind::Primary).height(30.0).show(ui);
+        if quit.on_hover_text("Los desmarca de este commit; siguen en tu carpeta").clicked() {
+            flow = Flow::Run(Cmd::Exclude(paths));
+        }
+        if Btn::new("Incluir de todos modos").kind(Kind::Danger).height(30.0).show(ui).clicked() {
+            flow = Flow::Run(Cmd::CommitAnyway);
+        }
+        if Btn::new("Cancelar").kind(Kind::Ghost).height(30.0).show(ui).clicked() {
+            flow = Flow::Close;
+        }
+    });
+    flow
 }
 
 fn found(items: &mut [(PathBuf, bool)], ui: &mut Ui) -> Flow {
@@ -551,6 +594,10 @@ fn settings(app: &mut App, name: &mut String, email: &mut String, editors: &[&'s
     dim(ui, "Se guardan en la configuración global de Git, para todos tus repositorios.");
     field(ui, "Nombre", "identidad", name, "Tu nombre");
     field(ui, "Correo", "correo", email, "tu@correo.com");
+    ui.add_space(4.0);
+    if widgets::check(ui, &mut app.cfg.check_secrets, "Avisar si un commit parece incluir credenciales").changed() {
+        app.cmds.push(Cmd::SaveConfig);
+    }
     if !editors.is_empty() {
         head(ui, "Editor");
         let shown = if app.cfg.editor.is_empty() { editors[0] } else { &app.cfg.editor };

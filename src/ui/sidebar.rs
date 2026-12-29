@@ -241,19 +241,19 @@ fn stash(s: &Session, i: usize, busy: bool, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
     let resp = resp.on_hover_text(format!("{}\nGuardado {}", st.message, widgets::ago(st.time)));
     resp.context_menu(|ui| {
         if widgets::item(ui, "Recuperar cambios", !busy) {
-            cmds.push(Cmd::StashPop(st.id.clone()));
+            cmds.push(Cmd::StashPop(st.sha.clone()));
         }
         if widgets::danger_item(ui, "Eliminar…", !busy) {
             cmds.push(Cmd::Show(Box::new(Modal::confirm(
                 "Eliminar borrador",
                 &format!("Se perderán los cambios guardados en «{name}»."),
                 "Eliminar borrador",
-                Cmd::StashDrop(st.id.clone()),
+                Cmd::StashDrop(st.sha.clone()),
             ))));
         }
     });
     if resp.double_clicked() && !busy {
-        cmds.push(Cmd::StashPop(st.id.clone()));
+        cmds.push(Cmd::StashPop(st.sha.clone()));
     }
 }
 

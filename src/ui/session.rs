@@ -10,6 +10,7 @@ use crate::git::ops::CommitRequest;
 use crate::git::patch::{self, Direction};
 use crate::git::refs::{Refs, web_url};
 use crate::git::status::{FileChange, FileKind, RepoInfo, Status};
+use crate::secrets::Target;
 use crate::watcher::RepoWatcher;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -352,6 +353,18 @@ impl Session {
             }
         }
         CommitRequest { files, patches, message: self.draft.message(), amend: self.draft.amend }
+    }
+
+    /// Lo mismo que `commit_request`, en la forma en que se revisa.
+    pub fn commit_target(&self) -> Target {
+        let mut t = Target::default();
+        for f in self.status.files.iter().filter(|f| includable(f) && !self.changes.excluded.contains(&f.path)) {
+            match self.changes.partial.get(&f.path) {
+                Some(p) => t.parts.push((f.path.clone(), p.diff.clone(), p.lines.clone())),
+                None => t.files.push(f.clone()),
+            }
+        }
+        t
     }
 
     pub fn branch_label(&self) -> String {

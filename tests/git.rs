@@ -5,6 +5,7 @@ use ramal::git::ops::{self, CommitRequest, Push, Side};
 use ramal::git::patch::{self, Direction};
 use ramal::git::status::{self, FileChange, FileKind, Pending, RepoInfo, Status};
 use ramal::git::{cmd, cmd::Cancel, history, refs, refs::Refs};
+use ramal::secrets::{self, Target};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
@@ -315,7 +316,16 @@ fn branches_merge_conflict_resolve_and_abort() {
     ops::rename_branch(t.root(), "otra", "tercera").unwrap();
     ops::delete_branch(t.root(), "tercera").unwrap();
     assert_eq!(Refs::load(t.root()).unwrap().branches.len(), 1);
-    assert!(!ops::valid_branch_name(t.root(), "con espacio") && ops::valid_branch_name(t.root(), "ok/ñ"));
+    // La regla propia debe coincidir con la de git.
+    for n in [
+        "ok/ñ", "a", "a.b", "a-", "v1.0", "a@b", "feat/x_y", "con espacio", "", "-a", "a/", "/a", "a//b", ".a", "a/.b", "a.", "a..b",
+        "a.lock", "a.lock/b", "a~1", "a^", "a:b", "a?", "a*", "a[b", "a\\b", "a@{b", "HEAD", "a\tb", "a]", "á{b}", "HEAD/x",
+    ] {
+        let git = !n.is_empty() && cmd::read(t.root(), &["check-ref-format", "--branch", n]).is_ok();
+        assert_eq!(ops::valid_branch_name(n), git, "{n:?}");
+    }
+    // Aquí git la acepta como abreviatura de HEAD, pero no se puede crear.
+    assert!(!ops::valid_branch_name("@"));
 }
 
 #[test]
@@ -347,7 +357,7 @@ fn switch_with_conflicting_changes_offers_stash() {
     let r = Refs::load(t.root()).unwrap();
     assert!(r.stashes[0].message.contains("Cambios de b"));
     ops::switch(t.root(), "b", false).unwrap();
-    ops::stash_pop(t.root(), &r.stashes[0].id).unwrap();
+    ops::stash_pop(t.root(), &r.stashes[0].sha).unwrap();
     assert_eq!(t.get("f"), "sucio\n");
 }
 
@@ -360,7 +370,7 @@ fn stash_takes_new_files_and_gives_them_back() {
     let before = t.status().files;
     ops::stash_push(t.root(), "todo").unwrap();
     assert!(t.status().files.is_empty(), "{:?}", t.status().files);
-    ops::stash_pop(t.root(), "stash@{0}").unwrap();
+    ops::stash_pop_last(t.root()).unwrap();
     assert_eq!(t.status().files, before);
     assert!(Refs::load(t.root()).unwrap().stashes.is_empty());
 }
@@ -407,6 +417,62 @@ fn remote_round_trip() {
 }
 
 #[test]
+fn drafts_are_found_by_identity_not_position() {
+    let t = T::with(&[("f", "1\n")]);
+    t.put("f", "A\n");
+    ops::stash_push(t.root(), "A").unwrap();
+    let a = Refs::load(t.root()).unwrap().stashes[0].clone();
+    // Otro programa guarda uno nuevo: el de antes pasa a ser el segundo.
+    t.put("f", "B\n");
+    ops::stash_push(t.root(), "B").unwrap();
+    ops::stash_drop(t.root(), &a.sha).unwrap();
+    let left = Refs::load(t.root()).unwrap().stashes;
+    assert!(left.len() == 1 && left[0].message.ends_with("B"), "{left:?}");
+    assert!(ops::stash_drop(t.root(), &a.sha).unwrap_err().detail.contains("ya no existe"));
+    ops::stash_pop(t.root(), &left[0].sha).unwrap();
+    assert_eq!(t.get("f"), "B\n");
+}
+
+#[test]
+fn windows_line_endings_in_a_new_file() {
+    for mode in ["input", "true"] {
+        let t = T::with(&[("f", "1\n")]);
+        t.git(&["config", "core.autocrlf", mode]);
+        t.put("nuevo", "a\r\nb\r\nc\r\n");
+        let d = t.diff("nuevo");
+        assert_eq!(d.added, 3, "{mode}");
+        let sel: Vec<bool> = (0..d.lines.len()).map(|i| d.text(i).trim_end() == "b").collect();
+        t.commit(vec![], vec![patch::build(&d, &sel, Direction::Stage).unwrap()], "parte");
+        assert_eq!(t.head("nuevo").trim_end(), "b", "{mode}");
+    }
+    let t = T::with(&[("f", "1\n")]);
+    let gone = FileChange { path: "no existe".into(), orig: None, kind: FileKind::New, untracked: true, submodule: false };
+    assert!(diff::worktree(t.root(), &gone, false, Options::default()).is_err(), "un error de verdad se sigue viendo");
+}
+
+#[test]
+fn credentials_only_in_what_is_added() {
+    let pw = format!("Clav3{}", "Segura");
+    let line = format!("password: '{pw}'\n");
+    let t = T::with(&[("viejo.ts", &format!("{line}x\n")), ("limpio.ts", "x\n")]);
+    t.put("viejo.ts", &format!("{line}x\ny\n"));
+    t.put("limpio.ts", &format!("x\n{line}z\n"));
+    t.put("nuevo.mjs", &format!("a\nb\n{line}"));
+    t.put(".env", "A=1\n");
+    t.put("bin.dat", &format!("\0{line}"));
+    let files = t.status().files;
+    let found = secrets::scan(t.root(), false, &Target { files, parts: vec![] });
+    let got: Vec<_> = found.iter().map(|f| (f.path.as_str(), f.line)).collect();
+    assert_eq!(got, [(".env", 0), ("limpio.ts", 2), ("nuevo.mjs", 3)]);
+    // Si esa línea no se eligió para el commit, no hay nada que avisar.
+    let d = std::sync::Arc::new(t.diff("limpio.ts"));
+    let only = |s: &str| (0..d.lines.len()).map(|i| d.text(i) == s).collect::<Vec<_>>();
+    let part = |sel| secrets::scan(t.root(), false, &Target { files: vec![], parts: vec![("limpio.ts".into(), d.clone(), sel)] });
+    assert!(part(only("z")).is_empty());
+    assert_eq!(part(only(line.trim_end())).len(), 1);
+}
+
+#[test]
 fn draft_of_some_files_leaves_the_rest() {
     let t = T::with(&[("a", "1\n"), ("b", "1\n"), ("sin tocar", "x\n"), ("borrado", "1\n")]);
     t.put("a", "2\n");
@@ -420,7 +486,7 @@ fn draft_of_some_files_leaves_the_rest() {
     let left: Vec<_> = t.status().files.into_iter().map(|f| f.path).collect();
     assert_eq!(left, ["b", "otro nuevo"]);
     assert_eq!((t.get("a").as_str(), t.get("b").as_str()), ("1\n", "2\n"));
-    ops::stash_pop(t.root(), "stash@{0}").unwrap();
+    ops::stash_pop_last(t.root()).unwrap();
     assert_eq!(t.status().files, before);
 }
 

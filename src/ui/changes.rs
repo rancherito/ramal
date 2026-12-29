@@ -497,9 +497,9 @@ pub fn header(
             opts.whole_file = !opts.whole_file;
             cmds.push(Cmd::ReloadDiff);
         }
-        let g = Btn::new("Espacios").kind(if opts.ignore_space { Kind::Ghost } else { Kind::Normal }).height(24.0);
+        let g = Btn::new("Sin espacios").kind(if opts.ignore_space { Kind::Primary } else { Kind::Normal }).height(24.0);
         let tip = if opts.ignore_space {
-            "Los cambios de espacios están ocultos. Mientras tanto no se pueden elegir líneas."
+            "Volver a mostrar los cambios de espacios. Mientras tanto no se pueden elegir líneas."
         } else {
             "Ocultar cambios que solo son de espacios"
         };

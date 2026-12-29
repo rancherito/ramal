@@ -230,13 +230,25 @@ pub fn switch(root: &Path, name: &str, remote: bool) -> Result<()> {
 /// Guarda los cambios, cambia de rama y los deja en el stash.
 pub fn switch_stashing(root: &Path, from: &str, name: &str, remote: bool) -> Result<()> {
     stash_push(root, &format!("Cambios de {from}"))?;
+    let saved = cmd::read_text(root, &["rev-parse", "--verify", "-q", "refs/stash"]);
     switch(root, name, remote).inspect_err(|_| {
-        let _ = stash_pop(root, "stash@{0}");
+        let _ = saved.and_then(|sha| stash_pop(root, &sha));
     })
 }
 
-pub fn valid_branch_name(root: &Path, name: &str) -> bool {
-    !name.is_empty() && cmd::read(root, &["check-ref-format", "--branch", name]).is_ok()
+/// Las reglas de `git check-ref-format --branch`, sin lanzar un proceso: se
+/// consulta en cada pulsación.
+pub fn valid_branch_name(name: &str) -> bool {
+    let bad = |c: char| c.is_ascii_control() || " ~^:?*[\\".contains(c);
+    !name.is_empty()
+        && name != "HEAD"
+        && name != "@"
+        && !name.starts_with('-')
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name.contains(bad)
+        && name.split('/').all(|p| !p.is_empty() && !p.starts_with('.') && !p.ends_with(".lock"))
 }
 
 pub fn create_branch(root: &Path, name: &str, from: Option<&str>) -> Result<()> {
@@ -298,12 +310,25 @@ pub fn stash_files(root: &Path, files: &[FileChange], message: &str) -> Result<(
     with_stdin_paths(root, &a, files.iter().flat_map(both_paths))
 }
 
-pub fn stash_pop(root: &Path, id: &str) -> Result<()> {
-    cmd::write(root, &["stash", "pop", "-q", id]).map(drop)
+/// Posición actual de un borrador. Git los numera, y el número cambia cada vez
+/// que alguien guarda otro: por eso se piden por su SHA.
+fn stash_at(root: &Path, sha: &str) -> Result<String> {
+    let list = cmd::read_text(root, &["stash", "list", "--format=%H %gd"])?;
+    let hit = list.lines().filter_map(|l| l.split_once(' ')).find(|x| x.0 == sha);
+    hit.map(|x| x.1.to_owned()).ok_or_else(|| GitError::new("Ese borrador ya no existe"))
 }
 
-pub fn stash_drop(root: &Path, id: &str) -> Result<()> {
-    cmd::write(root, &["stash", "drop", "-q", id]).map(drop)
+pub fn stash_pop(root: &Path, sha: &str) -> Result<()> {
+    cmd::write(root, &["stash", "pop", "-q", &stash_at(root, sha)?]).map(drop)
+}
+
+/// Recupera el más reciente.
+pub fn stash_pop_last(root: &Path) -> Result<()> {
+    cmd::write(root, &["stash", "pop", "-q"]).map(drop)
+}
+
+pub fn stash_drop(root: &Path, sha: &str) -> Result<()> {
+    cmd::write(root, &["stash", "drop", "-q", &stash_at(root, sha)?]).map(drop)
 }
 
 // --------------------------------------------------------------------- red

@@ -13,5 +13,6 @@ pub mod leveldb;
 pub mod markdown;
 pub mod media;
 pub mod repos;
+pub mod secrets;
 pub mod ui;
 pub mod watcher;

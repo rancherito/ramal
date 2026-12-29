@@ -12,6 +12,7 @@ use crate::git::refs::Refs;
 use crate::git::status::{self, FileChange, FileKind, RepoInfo, Status};
 use crate::git::{GitError, cmd};
 use crate::repos;
+use crate::secrets::{self, Finding, Target};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -38,7 +39,7 @@ Consultar
   diff --incoming [-r REPO] [ARCHIVO...]
 
 Modificar
-  commit   [-r REPO] -m MENSAJE (--all | ARCHIVO...)
+  commit   [-r REPO] -m MENSAJE (--all | ARCHIVO...) [--allow-secrets]
   switch   [-r REPO] RAMA [--create]
   fetch    [-r REPO | --all]
   pull     [-r REPO]
@@ -51,7 +52,8 @@ App
   open     [REPO]                      muestra el repositorio en la app
 
 `commit` incluye exactamente los archivos indicados, aunque haya otros en el
-índice. No hay forma de forzar un envío ni de borrar ramas desde aquí.
+índice. Si lo agregado parece llevar credenciales, falla y dice dónde; usa
+--allow-secrets solo si una persona lo revisó. No hay forma de forzar un envío ni de borrar ramas desde aquí.
 ";
 
 const COMMANDS: [&str; 20] = [
@@ -63,6 +65,7 @@ const COMMANDS: [&str; 20] = [
 enum Fail {
     Usage(String),
     Git(GitError),
+    Secrets(Vec<Finding>),
 }
 
 impl From<GitError> for Fail {
@@ -93,6 +96,7 @@ struct Args {
     pending: bool,
     create: bool,
     incoming: bool,
+    allow_secrets: bool,
     rest: Vec<String>,
 }
 
@@ -103,7 +107,7 @@ fn parse(cmd: &str, args: &[String]) -> Res<Args> {
         "add" => &["--alias"],
         "diff" => &["-r", "--incoming"],
         "log" => &["-r", "-n", "--search"],
-        "commit" => &["-r", "-m", "--all"],
+        "commit" => &["-r", "-m", "--all", "--allow-secrets"],
         "switch" => &["-r", "--create"],
         "fetch" => &["-r", "--all"],
         "stash" => &["-r", "-m"],
@@ -134,6 +138,7 @@ fn parse(cmd: &str, args: &[String]) -> Res<Args> {
             "--pending" => a.pending = true,
             "--create" => a.create = true,
             "--incoming" => a.incoming = true,
+            "--allow-secrets" => a.allow_secrets = true,
             _ => {
                 let Some(v) = it.next().cloned() else { return usage(format!("falta el valor de {x}")) };
                 match flag {
@@ -386,12 +391,17 @@ fn run(cmd: &str, a: &Args) -> Res<Value> {
             if files.is_empty() {
                 return fail("No hay cambios para incluir");
             }
+            let target = Target { files: files.clone(), parts: Vec::new() };
+            let found = if a.allow_secrets { Vec::new() } else { secrets::scan(root, st.head.is_none(), &target) };
+            if !found.is_empty() {
+                return Err(Fail::Secrets(found));
+            }
             ops::commit(&r, &CommitRequest { files, patches: vec![], message: m.clone(), amend: false })?;
         }
         "switch" => {
             let Some(b) = first else { return usage("falta la rama") };
             if a.create {
-                if !ops::valid_branch_name(root, b) {
+                if !ops::valid_branch_name(b) {
                     return fail(format!("«{b}» no es un nombre de rama válido"));
                 }
                 ops::create_branch(root, b, None)?;
@@ -421,7 +431,7 @@ fn run(cmd: &str, a: &Args) -> Res<Value> {
             }
             ops::stash_push(root, a.message.as_deref().unwrap_or_default())?;
         }
-        "unstash" => ops::stash_pop(root, "stash@{0}")?,
+        "unstash" => ops::stash_pop_last(root)?,
         "discard" => {
             if a.rest.is_empty() {
                 return usage("indica los archivos a descartar");
@@ -539,6 +549,12 @@ pub fn main(args: &[String]) -> Option<i32> {
         Err(Fail::Usage(t)) => {
             eprintln!("{}", json!({"error": t, "help": "ramal help"}));
             Some(2)
+        }
+        Err(Fail::Secrets(v)) => {
+            let list: Vec<Value> = v.iter().map(|f| json!({"path": f.path, "line": f.line, "kind": f.what})).collect();
+            let error = "No se hizo el commit: parece incluir credenciales. Que una persona lo revise.";
+            eprintln!("{}", json!({"error": error, "secrets": list}));
+            Some(1)
         }
         Err(Fail::Git(e)) => {
             eprintln!("{}", json!({"error": e.to_string(), "detail": e.detail}));

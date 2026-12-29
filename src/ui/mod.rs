@@ -15,7 +15,7 @@ pub mod theme;
 pub mod topbar;
 pub mod widgets;
 
-use crate::config::{Config, Repo, Theme};
+use crate::config::{Config, Damage, Repo, Theme};
 use crate::engine::{DiffKey, Engine, Loaded, Event, LaneId, Outcome};
 use crate::git::cmd::{Cancel, Progress};
 use crate::git::diff::{self, Options};
@@ -27,6 +27,7 @@ use crate::github::{self, Accounts, HostedRepo, LoginCode};
 use crate::markdown;
 use crate::media;
 use crate::repos::{self, Meta, Summary};
+use crate::secrets;
 use crate::watcher::{self, RepoWatcher};
 use egui::{CentralPanel, Frame, Id, Key, KeyboardShortcut, Modifiers, Panel, Ui};
 use modals::Modal;
@@ -54,6 +55,9 @@ pub enum Cmd {
     ReloadDiff,
     LoadMoreLog,
     Commit,
+    /// Tras el aviso de credenciales, por decisión del usuario.
+    CommitAnyway,
+    Exclude(Vec<String>),
     UndoCommit,
     SetAmend(bool),
     Discard(Vec<FileChange>),
@@ -207,12 +211,29 @@ impl App {
             login: None,
             cfg,
         };
+        app.warn_damage();
         app.load_repos();
         app.load_accounts();
         if let Some(p) = open.or_else(|| app.cfg.current.clone()) {
             app.open(p);
         }
         app
+    }
+
+    fn warn_damage(&mut self) {
+        let n = self.cfg.repos.len();
+        let (text, detail) = match &self.cfg.damage {
+            None => return,
+            Some(Damage::Saved(p)) => (
+                format!("Parte de tu configuración no se pudo leer. Recuperé {n} repositorios."),
+                format!("El archivo original quedó guardado en:\n{}", p.display()),
+            ),
+            Some(Damage::Locked) => (
+                "No se pudo leer tu configuración. Para no perderla, los cambios de esta sesión no se guardarán.".into(),
+                "Revisa los permisos de la carpeta de configuración de Ramal y vuelve a abrir la app.".into(),
+            ),
+        };
+        self.toasts.push(Toast { text, error: Some(GitError::new(detail)), born: Instant::now() });
     }
 
     pub fn toast(&mut self, text: impl Into<String>) {
@@ -229,7 +250,7 @@ impl App {
     // ------------------------------------------------------------ lectura
 
     fn open(&mut self, path: PathBuf) {
-        self.eng.run(LaneId::Status, 0, move |r| {
+        self.eng.run(LaneId::Open, 0, move |r| {
             let result = RepoInfo::open(&path);
             r.send(Event::Opened { path, result });
         });
@@ -263,7 +284,7 @@ impl App {
         let known = self.cfg.repo(&info.root).is_some();
         self.cfg.opened(&info.root);
         if !known {
-            self.load_repos();
+            self.show_new();
         }
         let mut s = Session::new(id, info);
         s.name = self.cfg.label(&s.info.root);
@@ -629,6 +650,10 @@ impl App {
             Ok(Outcome::Fetched(t)) => self.toast(t),
             Ok(Outcome::Cloned(p)) => {
                 self.toast("Repositorio clonado");
+                // A la lista antes de abrirlo: que quede aunque algo falle después.
+                let p = p.canonicalize().unwrap_or(p);
+                self.cfg.merge(vec![Repo::new(&p)]);
+                self.show_new();
                 self.open(p);
             }
             Ok(Outcome::Committed) => {
@@ -637,6 +662,11 @@ impl App {
                     s.changes.partial.clear();
                 }
                 self.toast("Commit creado");
+            }
+            Ok(Outcome::Secrets(found)) => {
+                if current {
+                    self.modal = Some(Modal::Secrets(found));
+                }
             }
             Ok(Outcome::Uncommitted(m)) => {
                 if let Some(s) = self.session.as_mut().filter(|_| current)
@@ -661,6 +691,13 @@ impl App {
         if current {
             self.refresh(true);
         }
+    }
+
+    /// Un filtro puesto escondería el repositorio recién agregado.
+    fn show_new(&mut self) {
+        self.repo_filter.clear();
+        self.only_pending = false;
+        self.load_repos();
     }
 
     fn add_repos(&mut self, found: Vec<Repo>) {
@@ -834,7 +871,13 @@ impl App {
                 self.load_diff();
             }
             Cmd::LoadMoreLog => self.load_log(true),
-            Cmd::Commit => {
+            Cmd::Exclude(paths) => {
+                if let Some(s) = &mut self.session {
+                    s.set_included(paths.iter().map(String::as_str), false);
+                }
+            }
+            Cmd::Commit | Cmd::CommitAnyway => {
+                let check = self.cfg.check_secrets && matches!(cmd, Cmd::Commit);
                 let Some(s) = &self.session else { return };
                 if self.identity.0.is_empty() || self.identity.1.is_empty() {
                     self.modal = Some(Modal::settings(self));
@@ -842,7 +885,14 @@ impl App {
                     return;
                 }
                 let req = s.commit_request();
-                self.op("Creando commit", move |i| ops::commit(i, &req).map(|()| Outcome::Committed));
+                let (target, unborn) = (s.commit_target(), s.status.head.is_none());
+                self.op("Creando commit", move |i| {
+                    let found = if check { secrets::scan(&i.root, unborn, &target) } else { Vec::new() };
+                    if !found.is_empty() {
+                        return Ok(Outcome::Secrets(found));
+                    }
+                    ops::commit(i, &req).map(|()| Outcome::Committed)
+                });
             }
             Cmd::UndoCommit => {
                 self.op("Deshaciendo commit", |i| ops::undo_commit(&i.root).map(Outcome::Uncommitted));

@@ -82,6 +82,35 @@ fn an_agent_can_work_by_alias() {
 }
 
 #[test]
+fn commits_with_credentials_need_a_person() {
+    let t = T(tempfile::tempdir().unwrap());
+    t.repo("r");
+    let pw = format!("Clav3{}", "Segura");
+    std::fs::write(t.root().join("r/a.mjs"), format!("const c = {{ password: '{pw}' }};\n")).unwrap();
+    let o = t.raw(&["commit", "-r", "r", "-m", "x", "--all"]);
+    assert_eq!(o.status.code(), Some(1));
+    let text = String::from_utf8(o.stderr).unwrap();
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!((&v["secrets"][0]["path"], &v["secrets"][0]["line"]), (&Value::from("a.mjs"), &Value::from(1)));
+    assert!(!text.contains(&pw), "nunca repite el valor");
+    assert_eq!(t.ok(&["commit", "-r", "r", "-m", "x", "--all", "--allow-secrets"])["files"], serde_json::json!([]));
+}
+
+#[test]
+fn a_bad_setting_keeps_the_list() {
+    let t = T(tempfile::tempdir().unwrap());
+    t.repo("uno");
+    t.repo("dos");
+    t.ok(&["add", "uno", "--alias", "mi uno"]);
+    let file = t.root().join("cfg/config.json");
+    let text = std::fs::read_to_string(&file).unwrap().replace("\"System\"", "\"Sepia\"");
+    std::fs::write(&file, text).unwrap();
+    t.ok(&["add", "dos"]);
+    let names: Vec<_> = t.ok(&["repos"]).as_array().unwrap().iter().map(|r| r["repo"].clone()).collect();
+    assert_eq!(names, ["dos", "mi uno"]);
+}
+
+#[test]
 fn mistakes_are_reported() {
     let t = T(tempfile::tempdir().unwrap());
     t.err(&["psuh"], 2);

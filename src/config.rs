@@ -31,6 +31,14 @@ impl Repo {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum Damage {
+    /// Se rescató lo legible; el original quedó en esta copia.
+    Saved(PathBuf),
+    /// No se pudo leer ni copiar: no se escribe encima, para no perderlo.
+    Locked,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -50,6 +58,11 @@ pub struct Config {
     pub editor: String,
     pub clone_dir: Option<PathBuf>,
     pub window: Option<[f32; 2]>,
+    /// Avisar si un commit parece incluir credenciales.
+    pub check_secrets: bool,
+    /// El archivo en disco tenía algo ilegible.
+    #[serde(skip)]
+    pub damage: Option<Damage>,
     /// Fecha del archivo que ya se leyó o escribió.
     #[serde(skip)]
     stamp: Option<std::time::SystemTime>,
@@ -71,6 +84,8 @@ impl Default for Config {
             editor: String::new(),
             clone_dir: None,
             window: None,
+            check_secrets: true,
+            damage: None,
             stamp: None,
         }
     }
@@ -93,15 +108,53 @@ fn dir() -> PathBuf {
 }
 
 fn modified() -> Option<std::time::SystemTime> {
-    std::fs::metadata(dir().join("config.json")).and_then(|m| m.modified()).ok()
+    modified_in(&dir())
+}
+
+fn modified_in(dir: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(dir.join("config.json")).and_then(|m| m.modified()).ok()
 }
 
 impl Config {
     pub fn load() -> Self {
-        let stamp = modified();
-        let read = std::fs::read(dir().join("config.json")).ok();
-        let cfg: Self = read.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Self { stamp, ..cfg }
+        Self::load_from(&dir())
+    }
+
+    fn load_from(dir: &Path) -> Self {
+        let file = dir.join("config.json");
+        let stamp = modified_in(dir);
+        let data = match std::fs::read(&file) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(_) => return Self { stamp, damage: Some(Damage::Locked), ..Self::default() },
+        };
+        // Serde también aceptaría `[]` como una configuración vacía.
+        let object = data.trim_ascii_start().starts_with(b"{");
+        if object && let Ok(cfg) = serde_json::from_slice::<Self>(&data) {
+            return Self { stamp, ..cfg };
+        }
+        // El nombre sale de la fecha del archivo: leerlo dos veces da una sola copia.
+        let secs = stamp.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        let copy = dir.join(format!("config-original-{secs}.json"));
+        let damage = if std::fs::write(&copy, &data).is_ok() { Damage::Saved(copy) } else { Damage::Locked };
+        Self { stamp, damage: Some(damage), ..Self::rescue(&data) }
+    }
+
+    /// Toma cada ajuste por separado: uno ilegible no arrastra a los demás.
+    fn rescue(data: &[u8]) -> Self {
+        let mut good = serde_json::to_value(Self::default()).unwrap_or_default();
+        let Ok(serde_json::Value::Object(found)) = serde_json::from_slice(data) else { return Self::default() };
+        for (key, mut value) in found {
+            if key == "repos" && let Some(list) = value.as_array_mut() {
+                list.retain(|r| serde_json::from_value::<Repo>(r.clone()).is_ok());
+            }
+            let mut next = good.clone();
+            next[&key] = value;
+            if serde_json::from_value::<Self>(next.clone()).is_ok() {
+                good = next;
+            }
+        }
+        serde_json::from_value(good).unwrap_or_default()
     }
 
     /// Toma la lista de repositorios si otro proceso (`ramal alias`, …) la cambió.
@@ -112,14 +165,22 @@ impl Config {
         }
         let disk = Self::load();
         self.stamp = disk.stamp;
+        if disk.damage.is_some() {
+            // Lo que hay en memoria está completo: vale más que lo rescatado.
+            return false;
+        }
         (self.repos, self.recent, self.current) = (disk.repos, disk.recent, disk.current);
         true
     }
 
     /// Escribe a un temporal y renombra: un cierre a medias no pierde la lista.
     pub fn save(&mut self) {
+        if self.damage == Some(Damage::Locked) {
+            return;
+        }
         let d = dir();
-        let tmp = d.join("config.json.tmp");
+        // Con el número de proceso: la app y el comando pueden guardar a la vez.
+        let tmp = d.join(format!("config.json.{}.tmp", std::process::id()));
         let ok = std::fs::create_dir_all(&d).is_ok()
             && serde_json::to_vec_pretty(self).is_ok_and(|b| std::fs::write(&tmp, b).is_ok());
         if ok {
@@ -195,5 +256,33 @@ impl Config {
             .clone()
             .or_else(|| self.current.as_ref().and_then(|c| c.parent().map(Path::to_owned)))
             .unwrap_or_else(|| home().join("Documents"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_bad_value_does_not_lose_the_list() {
+        let t = tempfile::tempdir().unwrap();
+        let put = |s: &str| std::fs::write(t.path().join("config.json"), s).unwrap();
+        let good = r#"{"repos":[{"path":"/a","alias":"web - a"},{"path":"/b"}],"theme":"Dark","sidebar":false}"#;
+        put(good);
+        let c = Config::load_from(t.path());
+        assert_eq!((c.repos.len(), c.damage), (2, None));
+
+        let bad = r#"{"repos":[{"path":"/a","alias":"web - a"},{"alias":7},{"path":"/b"}],"theme":"Sepia","sidebar":false,"nuevo":1}"#;
+        put(bad);
+        let c = Config::load_from(t.path());
+        assert_eq!((c.repos.len(), c.repos[0].alias.as_deref(), c.theme, c.sidebar), (2, Some("web - a"), Theme::System, false));
+        let Some(Damage::Saved(copy)) = c.damage else { panic!() };
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), bad, "el original queda intacto");
+
+        for broken in ["", "{\"repos\": [", "[]", "null"] {
+            put(broken);
+            assert!(matches!(Config::load_from(t.path()).damage, Some(Damage::Saved(_))), "{broken}");
+        }
+        assert_eq!(Config::load_from(&t.path().join("no existe")).damage, None);
     }
 }

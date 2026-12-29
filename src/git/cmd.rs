@@ -212,7 +212,9 @@ pub fn read_capped(repo: &Path, args: &[&str], max: usize) -> Result<(Vec<u8>, b
     let status = child.wait().map_err(spawn_err)?;
     let stderr = err_thread.join().unwrap_or_default();
     read.map_err(spawn_err)?;
-    if truncated || matches!(status.code(), Some(0 | 1)) && stderr.is_empty() || status.success() {
+    // El código 1 también lo usan algunos errores; un aviso no lo es.
+    let errors = String::from_utf8_lossy(&stderr).lines().any(|l| l.starts_with("error:") || l.starts_with("fatal:"));
+    if truncated || status.success() || status.code() == Some(1) && !errors {
         return Ok((buf, truncated));
     }
     Err(failure(&Output { status, stdout: Vec::new(), stderr }))

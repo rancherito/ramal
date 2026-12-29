@@ -12,6 +12,7 @@ use crate::git::{GitError, Result};
 use crate::github::{Accounts, HostedRepo, LoginCode};
 use crate::config::Repo;
 use crate::repos::{Meta, Summary};
+use crate::secrets::Finding;
 use crate::ui::preview::Media;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -110,6 +111,8 @@ pub enum Outcome {
     Quiet,
     Toast(String),
     Committed,
+    /// No se hizo el commit: parece llevar credenciales.
+    Secrets(Vec<Finding>),
     /// Se deshizo un commit: su mensaje vuelve al borrador.
     Uncommitted(String),
     Message(String),
@@ -127,10 +130,13 @@ pub enum LaneId {
     Background,
     Repos,
     Sync,
+    /// Aparte de `Status`: releer el repositorio actual no debe cancelar la
+    /// apertura de otro.
+    Open,
 }
 
 pub struct Engine {
-    lanes: [Lane; 8],
+    lanes: [Lane; 9],
     tx: Sender<(u64, Event)>,
     pub rx: Receiver<(u64, Event)>,
     ctx: egui::Context,
@@ -164,6 +170,7 @@ impl Engine {
             Lane::new("background", false),
             Lane::new("repos", true),
             Lane::new("sync", false),
+            Lane::new("open", true),
         ];
         Self { lanes, tx, rx, ctx }
     }
@@ -175,5 +182,25 @@ impl Engine {
     pub fn run(&self, lane: LaneId, session: u64, job: impl FnOnce(&Reply) + Send + 'static) {
         let r = self.reply(session);
         self.lanes[lane as usize].submit(Box::new(move || job(&r)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refresh_does_not_cancel_opening_a_repository() {
+        let e = Engine::new(egui::Context::default());
+        let gate = Arc::new(Mutex::new(()));
+        let held = gate.lock().unwrap();
+        // Una lectura en curso, la apertura, y otra lectura pedida justo después.
+        let g = gate.clone();
+        e.run(LaneId::Status, 1, move |_| drop(g.lock()));
+        e.run(LaneId::Open, 0, |r| r.send(Event::FetchStep));
+        e.run(LaneId::Status, 1, |r| r.send(Event::FilesChanged));
+        drop(held);
+        let got: Vec<u64> = (0..2).map(|_| e.rx.recv_timeout(Duration::from_secs(5)).unwrap().0).collect();
+        assert!(got.contains(&0) && got.contains(&1));
     }
 }
