@@ -61,4 +61,11 @@ cargo run --release --example bench -- lista <carpeta>
 cargo run --example capture -- <repo> <carpeta> <guion>   # maneja la app real y guarda capturas
 ```
 
-Probado en macOS (Apple Silicon). El código contempla Windows y Linux, pero ahí no se ha probado.
+Probado a mano solo en macOS (Apple Silicon). GitHub Actions compila en cada
+cambio para macOS, Windows y Linux; los binarios quedan en la pestaña Actions
+durante 30 días. No están firmados por Apple ni Microsoft.
+
+## Licencia
+
+Todos los derechos reservados. El código es público solo para leerlo: no se
+permite usarlo, copiarlo ni modificarlo. Ver [LICENSE](LICENSE).

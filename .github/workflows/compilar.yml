@@ -1,0 +1,67 @@
+name: Compilar
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", LICENSE]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compilar-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compilar:
+    name: ${{ matrix.nombre }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { nombre: macos-arm64, os: macos-latest }
+          - { nombre: macos-x64, os: macos-15-intel }
+          - { nombre: windows-x64, os: windows-latest }
+          # La versión más antigua disponible: el binario sirve en más distribuciones.
+          - { nombre: linux-x64, os: ubuntu-22.04 }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Rust
+        run: rustup update stable --no-self-update && rustup default stable && rustc --version
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ${{ matrix.nombre }}-${{ hashFiles('Cargo.lock') }}
+      - name: Pruebas
+        # Las del motor usan nombres de archivo que Windows no admite.
+        run: cargo test --locked ${{ runner.os == 'Windows' && '--lib' || '' }}
+      - name: Compilar
+        run: cargo build --release --locked
+      - name: Empaquetar
+        run: |
+          mkdir -p salida
+          case "$RUNNER_OS" in
+            macOS)
+              scripts/bundle.sh
+              ditto -c -k --keepParent dist/Ramal.app salida/Ramal-${{ matrix.nombre }}.zip ;;
+            Windows)
+              cp target/release/ramal.exe LICENSE salida/ ;;
+            Linux)
+              tar -czf salida/ramal-${{ matrix.nombre }}.tar.gz LICENSE -C target/release ramal -C ../../assets ramal.png ;;
+          esac
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ramal-${{ matrix.nombre }}
+          path: salida/
+          if-no-files-found: error
+          retention-days: 30

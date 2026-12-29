@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Cliente Git de escritorio nativo, rápido y liviano"
 publish = false
+license-file = "LICENSE"
 
 [lib]
 name = "ramal"
@@ -14,7 +15,7 @@ name = "ramal"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "accesskit"] }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "accesskit", "x11", "wayland"] }
 egui = { version = "0.38", default-features = false }
 memmap2 = "0.9"
 notify = "9"
