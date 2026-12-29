@@ -1,0 +1,1234 @@
+//! Aplicación: estado global, comandos y eventos.
+
+pub mod changes;
+pub mod diffview;
+pub mod history;
+pub mod icons;
+pub mod modals;
+pub mod palette;
+pub mod platform;
+pub mod repolist;
+pub mod session;
+pub mod sidebar;
+pub mod theme;
+pub mod topbar;
+pub mod widgets;
+
+use crate::config::{Config, Repo, Theme};
+use crate::engine::{DiffKey, Engine, Event, LaneId, Outcome};
+use crate::git::cmd::{Cancel, Progress};
+use crate::git::diff::{self, Options};
+use crate::git::ops::{self, Push, Side};
+use crate::git::refs::Refs;
+use crate::git::status::{self, FileChange, Pending, RepoInfo};
+use crate::git::{GitError, history as log};
+use crate::github::{self, Accounts, HostedRepo, LoginCode};
+use crate::repos::{self, Meta, Summary};
+use crate::watcher::{self, RepoWatcher};
+use egui::{CentralPanel, Frame, Id, Key, KeyboardShortcut, Modifiers, Panel, Ui};
+use modals::Modal;
+use session::{Draft, Session, Tab};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use theme::pal;
+
+const AUTO_FETCH: Duration = Duration::from_secs(10 * 60);
+
+/// Todo lo que el usuario puede pedir. La interfaz solo encola comandos; se
+/// ejecutan al final del cuadro, con acceso a toda la aplicación.
+#[derive(Clone, Debug)]
+pub enum Cmd {
+    Open(PathBuf),
+    PickFolder,
+    Forget(PathBuf),
+    Refresh,
+    Tab(Tab),
+    SelectFile(String),
+    SelectCommit(String),
+    SelectCommitFile(String),
+    ReloadDiff,
+    LoadMoreLog,
+    Commit,
+    UndoCommit,
+    SetAmend(bool),
+    Discard(Vec<FileChange>),
+    DiscardLines(String, Vec<bool>),
+    Ignore(String),
+    Resolve(String, Side),
+    Continue,
+    Abort,
+    Switch { name: String, remote: bool },
+    SwitchStashing { name: String, remote: bool },
+    CreateBranch { name: String, from: Option<String> },
+    RenameBranch { old: String, new: String },
+    DeleteBranch(String),
+    Merge(String),
+    Revert(String, bool),
+    CherryPick(String, bool),
+    Tag { name: String, sha: String },
+    StashPush(String),
+    StashPop(String),
+    StashDrop(String),
+    Fetch,
+    Pull,
+    Push { force: bool },
+    AddRemote(String),
+    Clone { url: String, dest: PathBuf },
+    Init(PathBuf),
+    SetIdentity(String, String),
+    LoadHosted,
+    CancelOp,
+    Show(Box<Modal>),
+    Palette(palette::Scope),
+    OpenUrl(String),
+    OpenEditor(Option<String>),
+    Reveal(Option<String>),
+    Terminal,
+    CopyText(String),
+    ToggleSidebar,
+    SaveConfig,
+    // Varios repositorios
+    ImportDesktop,
+    ScanFolder,
+    AddRepos(Vec<PathBuf>),
+    SetAlias(PathBuf, String),
+    Pin(PathBuf, bool),
+    SideRepos(bool),
+    ReloadRepos,
+    FetchAll,
+    CancelFetchAll,
+    OpenWith(PathBuf, Tool),
+    // Cuenta
+    Login,
+    CancelLogin,
+    Logout(String),
+    SwitchAccount(String),
+    Publish { owner: String, name: String, private: bool },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tool {
+    Editor,
+    Folder,
+    Terminal,
+}
+
+/// Lo que se sabe de cada repositorio de la lista.
+#[derive(Default)]
+pub struct Known {
+    pub meta: Meta,
+    pub summary: Option<Summary>,
+}
+
+pub struct FetchAll {
+    pub done: usize,
+    pub total: usize,
+    cancel: Arc<Vec<Cancel>>,
+}
+
+pub struct Login {
+    pub code: Option<LoginCode>,
+    cancel: Cancel,
+}
+
+pub struct Busy {
+    pub label: String,
+    pub progress: Progress,
+    pub cancel: Option<Cancel>,
+    /// Rama a la que se intentaba cambiar, por si hay que ofrecer un stash.
+    switching: Option<(String, bool)>,
+}
+
+pub struct Toast {
+    text: String,
+    error: Option<GitError>,
+    born: Instant,
+}
+
+pub struct App {
+    pub cfg: Config,
+    eng: Engine,
+    pub session: Option<Session>,
+    next_session: u64,
+    drafts: HashMap<PathBuf, Draft>,
+    pub modal: Option<Modal>,
+    pub palette: Option<palette::State>,
+    toasts: Vec<Toast>,
+    pub busy: Option<Busy>,
+    pub cmds: Vec<Cmd>,
+    pub hosted: Option<Result<Vec<HostedRepo>, GitError>>,
+    pub identity: (String, String),
+    pub opts: Options,
+    focused: bool,
+    pub repos: HashMap<PathBuf, Known>,
+    repos_at: Option<Instant>,
+    pub repo_filter: String,
+    pub only_pending: bool,
+    pub fetch_all: Option<FetchAll>,
+    /// Hay una instalación de GitHub Desktop de la que importar.
+    pub desktop: bool,
+    /// `None` mientras se consulta.
+    pub accounts: Option<Accounts>,
+    pub login: Option<Login>,
+}
+
+impl App {
+    pub fn new(ctx: &egui::Context, open: Option<PathBuf>) -> Self {
+        crate::git::cmd::load_user_path();
+        theme::install(ctx);
+        let cfg = Config::load();
+        apply_theme(ctx, cfg.theme);
+        let mut app = Self {
+            eng: Engine::new(ctx.clone()),
+            session: None,
+            next_session: 1,
+            drafts: HashMap::new(),
+            modal: None,
+            palette: None,
+            toasts: Vec::new(),
+            busy: None,
+            cmds: Vec::new(),
+            hosted: None,
+            identity: Default::default(),
+            opts: Options { ignore_space: cfg.ignore_space, whole_file: false },
+            focused: true,
+            repos: HashMap::new(),
+            repos_at: None,
+            repo_filter: String::new(),
+            only_pending: false,
+            fetch_all: None,
+            desktop: repos::has_desktop(),
+            accounts: None,
+            login: None,
+            cfg,
+        };
+        app.load_repos();
+        app.load_accounts();
+        if let Some(p) = open.or_else(|| app.cfg.current.clone()) {
+            app.open(p);
+        }
+        app
+    }
+
+    pub fn toast(&mut self, text: impl Into<String>) {
+        self.toasts.push(Toast { text: text.into(), error: None, born: Instant::now() });
+    }
+
+    fn fail(&mut self, e: GitError) {
+        if !e.cancelled {
+            self.toasts.retain(|t| t.error.is_none());
+            self.toasts.push(Toast { text: e.to_string(), error: Some(e), born: Instant::now() });
+        }
+    }
+
+    // ------------------------------------------------------------ lectura
+
+    fn open(&mut self, path: PathBuf) {
+        self.eng.run(LaneId::Status, 0, move |r| {
+            let result = RepoInfo::open(&path);
+            r.send(Event::Opened { path, result });
+        });
+    }
+
+    /// Lee en paralelo el estado de todos los repositorios de la lista.
+    fn load_repos(&mut self) {
+        self.repos_at = Some(Instant::now());
+        let paths: Vec<PathBuf> = self.cfg.repos.iter().map(|r| r.path.clone()).collect();
+        if paths.is_empty() {
+            return;
+        }
+        self.eng.run(LaneId::Repos, 0, move |r| {
+            r.send(Event::Metas(paths.iter().map(|p| (p.clone(), repos::meta(p))).collect()));
+            repos::for_each(&paths, 6, |_, p| r.send(Event::Summary(p.clone(), repos::summary(p))));
+        });
+    }
+
+    fn load_accounts(&mut self) {
+        self.eng.run(LaneId::Background, 0, |r| r.send(Event::Accounts(github::accounts())));
+    }
+
+    fn opened(&mut self, info: RepoInfo) {
+        let mut tab = Tab::Changes;
+        if let Some(s) = self.session.take() {
+            tab = s.tab;
+            self.drafts.insert(s.info.root.clone(), s.draft);
+        }
+        let id = self.next_session;
+        self.next_session += 1;
+        let known = self.cfg.repo(&info.root).is_some();
+        self.cfg.opened(&info.root);
+        if !known {
+            self.load_repos();
+        }
+        let mut s = Session::new(id, info);
+        s.name = self.cfg.label(&s.info.root);
+        s.tab = tab;
+        s.draft = self.drafts.get(&s.info.root).cloned().unwrap_or_default();
+        s.watcher = RepoWatcher::new(&s.info, self.eng.reply(id));
+        let root = s.info.root.clone();
+        self.session = Some(s);
+        self.refresh(true);
+        self.eng.run(LaneId::Detail, id, move |r| {
+            let (n, e) = ops::identity(&root);
+            r.send(Event::Identity(n, e));
+        });
+    }
+
+    /// Relee el estado; `refs` incluye ramas, stashes y remotos.
+    fn refresh(&mut self, refs: bool) {
+        let Some(s) = &mut self.session else { return };
+        let seen = s.watcher.as_ref().map_or(0, RepoWatcher::take);
+        let refs = refs || seen & watcher::GIT != 0;
+        s.dirty = false;
+        s.last_refresh = Instant::now();
+        let info = s.info.clone();
+        self.eng.run(LaneId::Status, s.id, move |r| {
+            let t = Instant::now();
+            let result = status::load(&info);
+            r.send(Event::Status { result, took: t.elapsed() });
+            if refs {
+                r.send(Event::Refs(Refs::load(&info.root)));
+            }
+        });
+    }
+
+    fn load_diff(&mut self) {
+        let opts = self.opts;
+        let Some(s) = &self.session else { return };
+        let root = s.info.root.clone();
+        match s.tab {
+            Tab::Changes => {
+                let Some(f) = s.selected_file().cloned() else { return };
+                let unborn = s.status.head.is_none();
+                self.eng.run(LaneId::Diff, s.id, move |r| {
+                    let result = diff::worktree(&root, &f, unborn, opts);
+                    let binary = result.as_ref().is_ok_and(|d| d.binary);
+                    let sizes = if binary { diff::sizes(&root, &f) } else { (None, None) };
+                    r.send(Event::Diff { key: DiffKey::Worktree { path: f.path }, result, sizes });
+                });
+            }
+            Tab::History => {
+                let (Some(d), Some(path)) = (s.history.detail.clone(), s.history.file.clone()) else { return };
+                self.eng.run(LaneId::Diff, s.id, move |r| {
+                    let orig = d.files.iter().find(|f| f.path == path).and_then(|f| f.orig.as_deref());
+                    let result = diff::commit(&root, d.parent.as_deref(), &d.sha, &path, orig, opts);
+                    r.send(Event::Diff { key: DiffKey::Commit { sha: d.sha.clone(), path }, result, sizes: (None, None) });
+                });
+            }
+        }
+    }
+
+    fn load_log(&mut self, more: bool) {
+        let Some(s) = &mut self.session else { return };
+        if s.status.head.is_none() {
+            s.history = Default::default();
+            s.history.loaded = true;
+            return;
+        }
+        let h = &mut s.history;
+        if more && (h.complete || h.loading) {
+            return;
+        }
+        h.loading = true;
+        h.stale = false;
+        let (skip, graph) = if more { (h.commits.len(), h.graph.clone()) } else { (0, Default::default()) };
+        let query = h.query.trim().to_owned();
+        h.applied = query.clone();
+        let root = s.info.root.clone();
+        self.eng.run(LaneId::Log, s.id, move |r| {
+            let result =
+                if query.is_empty() { log::page(&root, "HEAD", skip, graph) } else { log::search(&root, "HEAD", &query) };
+            let unpushed = if skip == 0 { log::unpushed(&root) } else { Vec::new() };
+            r.send(Event::Log { query, skip, result, unpushed });
+        });
+    }
+
+    fn load_detail(&mut self, sha: String) {
+        let Some(s) = &self.session else { return };
+        let root = s.info.root.clone();
+        self.eng.run(LaneId::Detail, s.id, move |r| r.send(Event::Detail(log::detail(&root, &sha))));
+    }
+
+    // ------------------------------------------------------------ eventos
+
+    fn pump(&mut self) {
+        while let Ok((sid, ev)) = self.eng.rx.try_recv() {
+            self.event(sid, ev);
+        }
+    }
+
+    fn event(&mut self, sid: u64, ev: Event) {
+        // Lo que no depende del repositorio abierto.
+        let ev = match ev {
+            Event::Opened { path, result } => {
+                match result {
+                    Ok(info) => self.opened(info),
+                    Err(_) if !path.exists() => {
+                        self.fail(GitError::new(format!("Ya no existe la carpeta {}", path.display())));
+                    }
+                    Err(e) if e.detail.contains("not a git repository") => self.modal = Some(Modal::NotARepo(path)),
+                    Err(e) => self.fail(e),
+                }
+                return;
+            }
+            Event::Hosted(r) => {
+                self.hosted = Some(r);
+                return;
+            }
+            Event::Progress(p) => {
+                if let Some(b) = &mut self.busy {
+                    b.progress = p;
+                }
+                return;
+            }
+            Event::Done { result } => {
+                self.done(sid, result);
+                return;
+            }
+            Event::Identity(n, e) => {
+                self.identity = (n, e);
+                return;
+            }
+            Event::Metas(m) => {
+                for (p, meta) in m {
+                    self.repos.entry(p).or_default().meta = meta;
+                }
+                return;
+            }
+            Event::Summary(p, s) => {
+                self.repos.entry(p).or_default().summary = Some(s);
+                return;
+            }
+            Event::FetchStep => {
+                if let Some(f) = &mut self.fetch_all {
+                    f.done += 1;
+                }
+                return;
+            }
+            Event::FetchDone(failed) => {
+                self.fetch_all = None;
+                self.fetched_all(failed);
+                return;
+            }
+            Event::Imported(r) => {
+                match r {
+                    Ok(v) => self.add_repos(v),
+                    Err(e) => self.fail(e),
+                }
+                return;
+            }
+            Event::Scanned(dir, found) => {
+                let new: Vec<_> = found.into_iter().filter(|p| self.cfg.repo(p).is_none()).map(|p| (p, true)).collect();
+                if new.is_empty() {
+                    self.toast(format!("No hay repositorios nuevos en {}", palette::tilde(&dir)));
+                } else {
+                    self.modal = Some(Modal::Found(new));
+                }
+                return;
+            }
+            Event::Accounts(a) => {
+                self.accounts = Some(a);
+                return;
+            }
+            Event::Login(code) => {
+                if let Some(l) = &mut self.login {
+                    l.code = Some(code);
+                }
+                return;
+            }
+            Event::LoginDone(r) => {
+                self.login = None;
+                match r {
+                    Ok(()) => self.toast("Sesión iniciada"),
+                    Err(e) => self.fail(e),
+                }
+                self.hosted = None;
+                self.load_accounts();
+                return;
+            }
+            other => other,
+        };
+        let Some(s) = self.session.as_mut().filter(|s| s.id == sid) else { return };
+        match ev {
+            Event::Status { result: Ok(st), took } => {
+                s.cost = took;
+                self.repos.entry(s.info.root.clone()).or_default().summary = Some(Summary::of(&st));
+                let moved = s.set_status(st);
+                if moved {
+                    s.history.stale = true;
+                }
+                if s.tab == Tab::Changes {
+                    self.load_diff();
+                }
+                self.sync_log();
+            }
+            Event::Status { result: Err(e), .. } => {
+                s.loaded = true;
+                self.fail(e);
+            }
+            Event::Refs(Ok(r)) => {
+                if *s.refs != r {
+                    s.history.stale = true;
+                }
+                s.set_refs(r);
+                self.sync_log();
+            }
+            Event::Refs(Err(_)) => {}
+            Event::Log { query, skip, result, unpushed } => {
+                let h = &mut s.history;
+                if query != h.applied {
+                    return;
+                }
+                h.loading = false;
+                h.loaded = true;
+                match result {
+                    Ok(p) => {
+                        if skip == 0 {
+                            h.commits.clear();
+                            h.unpushed = unpushed.into_iter().collect();
+                        }
+                        h.commits.truncate(skip);
+                        h.commits.extend(p.commits);
+                        (h.graph, h.complete) = (p.graph, p.complete);
+                        let keep = h.selected.as_ref().is_some_and(|x| h.commits.iter().any(|c| *c.sha == **x));
+                        if !keep && let Some(first) = h.commits.first().map(|c| c.sha.to_string()) {
+                            self.cmds.push(Cmd::SelectCommit(first));
+                        }
+                    }
+                    Err(e) => self.fail(e),
+                }
+            }
+            Event::Detail(Ok(d)) => {
+                let h = &mut s.history;
+                if h.selected.as_deref() != Some(&d.sha) {
+                    return;
+                }
+                let keep = h.file.as_ref().is_some_and(|p| d.files.iter().any(|f| f.path == *p));
+                if !keep {
+                    h.file = d.files.first().map(|f| f.path.clone());
+                }
+                if h.file.is_none() {
+                    h.pane.reset();
+                }
+                h.detail = Some(Arc::new(d));
+                self.load_diff();
+            }
+            Event::Detail(Err(e)) => self.fail(e),
+            Event::Diff { key, result, sizes } => match &key {
+                DiffKey::Worktree { path } => {
+                    if s.changes.selected.as_deref() == Some(path) {
+                        s.receive_worktree_diff(path.clone(), result, sizes, self.opts);
+                    }
+                }
+                DiffKey::Commit { sha, path } => {
+                    let h = &mut s.history;
+                    if h.selected.as_deref() == Some(sha) && h.file.as_deref() == Some(path) {
+                        h.pane.receive(key, result, sizes);
+                    }
+                }
+            },
+            // Durante una operación se vería un estado a medias; al terminar se relee todo.
+            Event::BackgroundFetch(true) if self.busy.is_none() => self.refresh(true),
+            Event::FilesChanged => s.dirty = true,
+            _ => {}
+        }
+    }
+
+    /// Recarga el historial solo si se está viendo y quedó viejo.
+    fn sync_log(&mut self) {
+        let Some(s) = &self.session else { return };
+        if s.loaded && s.tab == Tab::History && (s.history.stale || !s.history.loaded) && !s.history.loading {
+            self.load_log(false);
+        }
+    }
+
+    fn done(&mut self, sid: u64, result: Result<Outcome, GitError>) {
+        let busy = self.busy.take();
+        let current = self.session.as_ref().is_some_and(|s| s.id == sid);
+        if result.is_ok() {
+            // Si algo salió bien después, el error anterior ya no viene al caso.
+            self.toasts.retain(|t| t.error.is_none());
+        }
+        match result {
+            Ok(Outcome::Quiet) => {}
+            Ok(Outcome::Toast(t)) => self.toast(t),
+            Ok(Outcome::Fetched(t)) => self.toast(t),
+            Ok(Outcome::Cloned(p)) => {
+                self.toast("Repositorio clonado");
+                self.open(p);
+            }
+            Ok(Outcome::Committed) => {
+                if let Some(s) = self.session.as_mut().filter(|_| current) {
+                    s.draft = Draft::default();
+                    s.changes.partial.clear();
+                }
+                self.toast("Commit creado");
+            }
+            Ok(Outcome::Uncommitted(m)) => {
+                if let Some(s) = self.session.as_mut().filter(|_| current)
+                    && s.draft.is_empty()
+                {
+                    s.draft.set(&m);
+                }
+                self.toast("Commit deshecho. Sus cambios siguen aquí.");
+            }
+            Ok(Outcome::Message(m)) => {
+                if let Some(s) = self.session.as_mut().filter(|_| current) {
+                    s.draft.set(&m);
+                }
+            }
+            Err(e) => match busy.and_then(|b| b.switching) {
+                Some((name, remote)) if current && e.detail.contains("would be overwritten by") => {
+                    self.modal = Some(Modal::SwitchBlocked { name, remote });
+                }
+                _ => self.fail(e),
+            },
+        }
+        if current {
+            self.refresh(true);
+        }
+    }
+
+    fn add_repos(&mut self, found: Vec<Repo>) {
+        let n = self.cfg.merge(found);
+        self.toast(match n {
+            0 => "Tu lista ya estaba al día".into(),
+            1 => "1 repositorio agregado".into(),
+            _ => format!("{n} repositorios agregados"),
+        });
+        self.cfg.side_repos = true;
+        self.cfg.sidebar = true;
+        if let Some(s) = &mut self.session {
+            s.name = self.cfg.label(&s.info.root);
+        }
+        self.load_repos();
+    }
+
+    fn fetched_all(&mut self, failed: Vec<(PathBuf, GitError)>) {
+        if failed.iter().any(|f| f.1.cancelled) {
+            self.toast("Búsqueda cancelada");
+        } else if failed.is_empty() {
+            let n = self.repos.values().filter(|k| k.summary.as_ref().is_some_and(|s| s.behind > 0)).count();
+            self.toast(match n {
+                0 => "Todos al día con el remoto".into(),
+                1 => "Hay cambios por traer en 1 repositorio".into(),
+                _ => format!("Hay cambios por traer en {n} repositorios"),
+            });
+        } else {
+            let list: Vec<String> =
+                failed.iter().map(|(p, e)| format!("{}\n{}\n", self.cfg.label(p), e.detail)).collect();
+            let text = format!("No se pudo consultar {} de tus repositorios", failed.len());
+            self.toasts.push(Toast { text, error: Some(GitError::new(list.join("\n"))), born: Instant::now() });
+        }
+        self.refresh(true);
+    }
+
+    // ----------------------------------------------------------- comandos
+
+    /// Lanza una operación que modifica el repositorio. Solo una a la vez.
+    fn op(&mut self, label: &str, f: impl FnOnce(&RepoInfo) -> Result<Outcome, GitError> + Send + 'static) {
+        let Some(s) = &self.session else { return };
+        if self.busy.is_some() {
+            return;
+        }
+        let (id, info) = (s.id, s.info.clone());
+        self.busy = Some(Busy { label: label.into(), progress: Progress::default(), cancel: None, switching: None });
+        self.eng.run(LaneId::Ops, id, move |r| r.send(Event::Done { result: f(&info) }));
+    }
+
+    fn net(
+        &mut self,
+        label: &str,
+        f: impl FnOnce(&Cancel, &mut dyn FnMut(Progress)) -> Result<Outcome, GitError> + Send + 'static,
+    ) {
+        if self.busy.is_some() {
+            return;
+        }
+        let id = self.session.as_ref().map_or(0, |s| s.id);
+        let cancel = Cancel::default();
+        self.busy =
+            Some(Busy { label: label.into(), progress: Progress::default(), cancel: Some(cancel.clone()), switching: None });
+        self.eng.run(LaneId::Ops, id, move |r| {
+            let mut last = Progress::default();
+            let result = f(&cancel, &mut |p| {
+                // Git informa cientos de veces por segundo: solo pasan cambios visibles.
+                let step = |x: &Progress| x.fraction.map(|v| (v * 100.0) as i32);
+                if p.text != last.text || step(&p) != step(&last) {
+                    last = p.clone();
+                    r.send(Event::Progress(p));
+                }
+            });
+            r.send(Event::Done { result });
+        });
+    }
+
+    fn account(&mut self, f: impl FnOnce() -> Result<(), GitError> + Send + 'static) {
+        self.accounts = None;
+        self.hosted = None;
+        self.eng.run(LaneId::Background, 0, move |r| {
+            if let Err(e) = f() {
+                r.send(Event::LoginDone(Err(e)));
+            }
+            r.send(Event::Accounts(github::accounts()));
+        });
+    }
+
+    fn start_fetch_all(&mut self) {
+        if self.fetch_all.is_some() {
+            return;
+        }
+        let gone = |p: &PathBuf| self.repos.get(p).and_then(|k| k.summary.as_ref()).is_some_and(|s| s.missing);
+        let paths: Vec<PathBuf> = self.cfg.repos.iter().map(|r| r.path.clone()).filter(|p| !gone(p)).collect();
+        if paths.is_empty() {
+            return;
+        }
+        let cancel: Arc<Vec<Cancel>> = Arc::new(paths.iter().map(|_| Cancel::default()).collect());
+        self.fetch_all = Some(FetchAll { done: 0, total: paths.len(), cancel: cancel.clone() });
+        self.eng.run(LaneId::Sync, 0, move |r| {
+            let failed = std::sync::Mutex::new(Vec::new());
+            repos::for_each(&paths, 6, |i, p| {
+                match repos::fetch(p, &cancel[i]) {
+                    Some(Err(e)) => failed.lock().unwrap().push((p.clone(), e)),
+                    Some(Ok(())) => r.send(Event::Summary(p.clone(), repos::summary(p))),
+                    None => {}
+                }
+                r.send(Event::FetchStep);
+            });
+            r.send(Event::FetchDone(failed.into_inner().unwrap()));
+        });
+    }
+
+    fn root(&self) -> PathBuf {
+        self.session.as_ref().map(|s| s.info.root.clone()).unwrap_or_default()
+    }
+
+    fn run(&mut self, ctx: &egui::Context, cmd: Cmd) {
+        let quiet = |r: crate::git::Result<()>| r.map(|()| Outcome::Quiet);
+        match cmd {
+            Cmd::Open(p) => self.open(p),
+            Cmd::PickFolder => {
+                if let Some(p) = rfd::FileDialog::new().set_title("Elige la carpeta del repositorio").pick_folder() {
+                    self.open(p);
+                }
+            }
+            Cmd::Forget(p) => {
+                self.cfg.forget(&p);
+                self.repos.remove(&p);
+                if self.session.as_ref().is_some_and(|s| s.info.root == p) {
+                    self.session = None;
+                }
+            }
+            Cmd::Refresh => {
+                if let Some(s) = &mut self.session {
+                    s.history.stale = true;
+                }
+                self.refresh(true);
+            }
+            Cmd::Tab(t) => {
+                if let Some(s) = &mut self.session {
+                    s.tab = t;
+                }
+                self.sync_log();
+                self.load_diff();
+            }
+            Cmd::SelectFile(p) => {
+                if let Some(s) = &mut self.session {
+                    s.changes.selected = Some(p);
+                    s.changes.reveal = true;
+                }
+                self.load_diff();
+            }
+            Cmd::SelectCommit(sha) => {
+                if let Some(s) = &mut self.session {
+                    s.history.selected = Some(sha.clone());
+                    s.history.reveal = true;
+                }
+                self.load_detail(sha);
+            }
+            Cmd::SelectCommitFile(p) => {
+                if let Some(s) = &mut self.session {
+                    s.history.file = Some(p);
+                }
+                self.load_diff();
+            }
+            Cmd::ReloadDiff => {
+                self.cfg.ignore_space = self.opts.ignore_space;
+                self.cfg.save();
+                self.load_diff();
+            }
+            Cmd::LoadMoreLog => self.load_log(true),
+            Cmd::Commit => {
+                let Some(s) = &self.session else { return };
+                if self.identity.0.is_empty() || self.identity.1.is_empty() {
+                    self.modal = Some(Modal::settings(self));
+                    self.toast("Antes del primer commit, escribe tu nombre y correo.");
+                    return;
+                }
+                let req = s.commit_request();
+                self.op("Creando commit", move |i| ops::commit(i, &req).map(|()| Outcome::Committed));
+            }
+            Cmd::UndoCommit => {
+                self.op("Deshaciendo commit", |i| ops::undo_commit(&i.root).map(Outcome::Uncommitted));
+            }
+            Cmd::SetAmend(on) => {
+                let Some(s) = &mut self.session else { return };
+                s.draft.amend = on;
+                if on && s.draft.is_empty() {
+                    self.op("Leyendo mensaje", |i| ops::last_message(&i.root).map(Outcome::Message));
+                }
+            }
+            Cmd::Discard(files) => {
+                let text = match files.len() {
+                    1 => "Cambios descartados. Hay una copia en la Papelera.".into(),
+                    n => format!("Cambios de {n} archivos descartados. Hay copias en la Papelera."),
+                };
+                self.op("Descartando", move |i| ops::discard(i, &files).map(|()| Outcome::Toast(text)));
+            }
+            Cmd::DiscardLines(path, lines) => {
+                let Some(d) = self.session.as_ref().and_then(|s| s.changes.pane.diff.clone()) else { return };
+                self.op("Descartando líneas", move |i| quiet(ops::discard_lines(i, &path, &d, &lines)));
+            }
+            Cmd::Ignore(p) => self.op("Actualizando .gitignore", move |i| quiet(ops::ignore(&i.root, &p))),
+            Cmd::Resolve(p, side) => self.op("Resolviendo conflicto", move |i| quiet(ops::resolve(&i.root, &p, side))),
+            Cmd::Continue => {
+                let Some(s) = &self.session else { return };
+                let Some(op) = s.status.pending else { return };
+                let (st, msg) = (s.status.clone(), s.draft.message());
+                self.op("Continuando", move |i| {
+                    ops::continue_pending(i, op, &st.files, &msg)
+                        .map(|()| Outcome::Toast(format!("{} terminada", op.label())))
+                });
+            }
+            Cmd::Abort => {
+                let Some(op) = self.session.as_ref().and_then(|s| s.status.pending) else { return };
+                self.op("Abortando", move |i| quiet(ops::abort_pending(&i.root, op)));
+            }
+            Cmd::Switch { name, remote } => {
+                let target = (name.clone(), remote);
+                let label = format!("Cambiando a {name}");
+                self.op(&label, move |i| quiet(ops::switch(&i.root, &name, remote)));
+                if let Some(b) = &mut self.busy {
+                    b.switching = Some(target);
+                }
+            }
+            Cmd::SwitchStashing { name, remote } => {
+                let from = self.session.as_ref().map(Session::branch_label).unwrap_or_default();
+                self.op("Guardando y cambiando de rama", move |i| {
+                    ops::switch_stashing(&i.root, &from, &name, remote)
+                        .map(|()| Outcome::Toast(format!("Tus cambios de {from} quedaron en el stash")))
+                });
+            }
+            Cmd::CreateBranch { name, from } => {
+                self.op("Creando rama", move |i| quiet(ops::create_branch(&i.root, &name, from.as_deref())));
+            }
+            Cmd::RenameBranch { old, new } => {
+                self.op("Renombrando rama", move |i| quiet(ops::rename_branch(&i.root, &old, &new)));
+            }
+            Cmd::DeleteBranch(n) => self.op("Eliminando rama", move |i| {
+                ops::delete_branch(&i.root, &n).map(|()| Outcome::Toast(format!("Rama {n} eliminada")))
+            }),
+            Cmd::Merge(n) => self.op("Fusionando", move |i| {
+                ops::merge(&i.root, &n).map(|()| Outcome::Toast(format!("{n} fusionada")))
+            }),
+            Cmd::Revert(sha, m) => self.op("Revirtiendo commit", move |i| {
+                ops::revert(&i.root, &sha, m).map(|()| Outcome::Toast("Commit revertido".into()))
+            }),
+            Cmd::CherryPick(sha, m) => self.op("Aplicando commit", move |i| {
+                ops::cherry_pick(&i.root, &sha, m).map(|()| Outcome::Toast("Commit aplicado".into()))
+            }),
+            Cmd::Tag { name, sha } => self.op("Creando etiqueta", move |i| {
+                ops::tag(&i.root, &name, &sha).map(|()| Outcome::Toast(format!("Etiqueta {name} creada")))
+            }),
+            Cmd::StashPush(m) => self.op("Guardando en el stash", move |i| {
+                ops::stash_push(&i.root, &m).map(|()| Outcome::Toast("Cambios guardados en el stash".into()))
+            }),
+            Cmd::StashPop(id) => self.op("Recuperando cambios", move |i| {
+                ops::stash_pop(&i.root, &id).map(|()| Outcome::Toast("Cambios recuperados del stash".into()))
+            }),
+            Cmd::StashDrop(id) => self.op("Eliminando stash", move |i| quiet(ops::stash_drop(&i.root, &id))),
+            Cmd::Fetch => {
+                let Some(s) = &self.session else { return };
+                let Some(r) = s.refs.remote_for(s.status.upstream.as_deref()).map(|r| r.name.clone()) else { return };
+                let root = self.root();
+                self.net("Buscando cambios", move |c, on| {
+                    ops::fetch(&root, &r, c, on).map(|()| Outcome::Fetched("Al día con el remoto".into()))
+                });
+            }
+            Cmd::Pull => {
+                let root = self.root();
+                self.net("Trayendo cambios", move |c, on| {
+                    ops::pull(&root, c, on).map(|()| Outcome::Toast("Cambios traídos".into()))
+                });
+            }
+            Cmd::Push { force } => {
+                let Some(s) = &self.session else { return };
+                let Some(r) = s.refs.remote_for(s.status.upstream.as_deref()).map(|r| r.name.clone()) else {
+                    self.modal = Some(Modal::AddRemote(String::new()));
+                    return;
+                };
+                let Some(branch) = s.status.branch.clone() else { return };
+                let up = s.status.published().then(|| s.status.upstream.clone()).flatten();
+                let (root, remote) = (self.root(), r);
+                self.net("Enviando", move |c, on| {
+                    let p = Push { remote: &remote, branch: &branch, upstream: up.as_deref(), force };
+                    ops::push(&root, &p, c, on).map(|()| Outcome::Toast(format!("{branch} enviada a {remote}")))
+                });
+            }
+            Cmd::AddRemote(url) => self.op("Agregando remoto", move |i| {
+                crate::git::cmd::write(&i.root, &["remote", "add", "origin", "--", url.trim()])
+                    .map(|_| Outcome::Toast("Remoto agregado. Ya puedes publicar la rama.".into()))
+            }),
+            Cmd::Clone { url, dest } => {
+                self.cfg.clone_dir = dest.parent().map(Into::into);
+                self.cfg.save();
+                self.net("Clonando", move |c, on| ops::clone(&url, &dest, c, on).map(|()| Outcome::Cloned(dest)));
+            }
+            Cmd::Init(p) => match ops::init(&p) {
+                Ok(()) => self.open(p),
+                Err(e) => self.fail(e),
+            },
+            Cmd::SetIdentity(n, e) => {
+                let dir = self.session.as_ref().map_or_else(crate::config::home, |s| s.info.root.clone());
+                match ops::set_identity(&dir, &n, &e) {
+                    Ok(()) => self.identity = (n, e),
+                    Err(e) => self.fail(e),
+                }
+            }
+            Cmd::LoadHosted => {
+                if !matches!(self.hosted, Some(Ok(_))) {
+                    self.hosted = None;
+                    self.eng.run(LaneId::Background, 0, |r| r.send(Event::Hosted(github::repos())));
+                }
+            }
+            Cmd::CancelOp => {
+                if let Some(c) = self.busy.as_ref().and_then(|b| b.cancel.as_ref()) {
+                    c.cancel();
+                }
+            }
+            Cmd::Show(m) => {
+                if matches!(*m, Modal::Clone { .. }) {
+                    self.cmds.push(Cmd::LoadHosted);
+                }
+                self.modal = Some(*m);
+            }
+            Cmd::Palette(scope) => self.palette = Some(palette::State::new(self, scope)),
+            Cmd::OpenUrl(u) => ctx.open_url(egui::OpenUrl::new_tab(u)),
+            Cmd::OpenEditor(rel) => {
+                let p = rel.map_or_else(|| self.root(), |r| self.root().join(r));
+                if let Err(e) = platform::open_editor(&self.cfg.editor, &self.root(), &p) {
+                    self.fail(GitError::new(e));
+                }
+            }
+            Cmd::Reveal(rel) => platform::reveal(&rel.map_or_else(|| self.root(), |r| self.root().join(r))),
+            Cmd::Terminal => platform::terminal(&self.root()),
+            Cmd::CopyText(t) => {
+                ctx.copy_text(t);
+                self.toast("Copiado");
+            }
+            Cmd::ToggleSidebar => {
+                self.cfg.sidebar = !self.cfg.sidebar;
+                self.cfg.save();
+            }
+            Cmd::SaveConfig => {
+                apply_theme(ctx, self.cfg.theme);
+                self.cfg.save();
+            }
+            Cmd::ImportDesktop => self.eng.run(LaneId::Background, 0, |r| r.send(Event::Imported(repos::from_desktop()))),
+            Cmd::ScanFolder => {
+                if let Some(p) = rfd::FileDialog::new().set_title("Elige dónde buscar repositorios").pick_folder() {
+                    self.toast("Buscando repositorios");
+                    self.eng.run(LaneId::Background, 0, move |r| {
+                        let found = repos::scan(&p);
+                        r.send(Event::Scanned(p, found));
+                    });
+                }
+            }
+            Cmd::AddRepos(v) => self.add_repos(v.iter().map(|p| Repo::new(p)).collect()),
+            Cmd::SetAlias(p, a) => {
+                let a = a.trim().to_owned();
+                self.cfg.update_repo(&p, |r| r.alias = (!a.is_empty()).then_some(a));
+                if let Some(s) = self.session.as_mut().filter(|s| s.info.root == p) {
+                    s.name = self.cfg.label(&p);
+                }
+            }
+            Cmd::Pin(p, on) => self.cfg.update_repo(&p, |r| r.pinned = on),
+            Cmd::SideRepos(on) => {
+                self.cfg.side_repos = on;
+                self.cfg.save();
+            }
+            Cmd::ReloadRepos => self.load_repos(),
+            Cmd::FetchAll => self.start_fetch_all(),
+            Cmd::CancelFetchAll => {
+                if let Some(f) = &self.fetch_all {
+                    f.cancel.iter().for_each(Cancel::cancel);
+                }
+            }
+            Cmd::OpenWith(p, t) => match t {
+                Tool::Folder => platform::reveal(&p),
+                Tool::Terminal => platform::terminal(&p),
+                Tool::Editor => {
+                    if let Err(e) = platform::open_editor(&self.cfg.editor, &p, &p) {
+                        self.fail(GitError::new(e));
+                    }
+                }
+            },
+            Cmd::Login => {
+                if self.login.is_none() {
+                    let cancel = Cancel::default();
+                    self.login = Some(Login { code: None, cancel: cancel.clone() });
+                    let r = self.eng.reply(0);
+                    // Hilo propio: puede quedar minutos esperando al usuario.
+                    std::thread::spawn(move || {
+                        let result = github::login(&cancel, |c| r.send(Event::Login(c)));
+                        r.send(Event::LoginDone(result));
+                    });
+                }
+            }
+            Cmd::CancelLogin => {
+                if let Some(l) = &self.login {
+                    l.cancel.cancel();
+                }
+            }
+            Cmd::Logout(who) => self.account(move || github::logout(&who)),
+            Cmd::SwitchAccount(who) => self.account(move || github::switch(&who)),
+            Cmd::Publish { owner, name, private } => self.op("Publicando en GitHub", move |i| {
+                github::publish(&i.root, &owner, &name, private)
+                    .map(|()| Outcome::Toast(format!("Publicado en github.com/{owner}/{name}")))
+            }),
+        }
+    }
+
+    // ------------------------------------------------------------- tiempo
+
+    /// Refresco por cambios en disco y fetch periódico.
+    fn tick(&mut self, ctx: &egui::Context) {
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        let gained = focused && !self.focused;
+        self.focused = focused;
+        let idle = self.busy.is_none();
+        // Al volver a la ventana, los demás repositorios también pueden haber cambiado.
+        if gained && self.repos_at.is_none_or(|t| t.elapsed() > Duration::from_secs(15)) {
+            self.load_repos();
+        }
+        let Some(s) = &mut self.session else { return };
+        if gained {
+            s.dirty = true;
+        }
+        if s.dirty && idle {
+            // Se adapta a lo que cuesta leer este repositorio, y va más lento de fondo.
+            let gap = if focused { Duration::from_millis(250) } else { Duration::from_secs(2) }.max(s.cost * 6);
+            let since = s.last_refresh.elapsed();
+            if since >= gap || gained {
+                self.refresh(false);
+            } else {
+                ctx.request_repaint_after(gap - since);
+            }
+        }
+        let Some(s) = &mut self.session else { return };
+        if let Some(t) = s.history.typed_at {
+            let wait = Duration::from_millis(180);
+            if t.elapsed() >= wait {
+                s.history.typed_at = None;
+                self.load_log(false);
+            } else {
+                ctx.request_repaint_after(wait);
+            }
+        }
+        self.auto_fetch(ctx);
+    }
+
+    fn auto_fetch(&mut self, ctx: &egui::Context) {
+        let (on, focused, idle) = (self.cfg.auto_fetch, self.focused, self.busy.is_none());
+        let Some(s) = &mut self.session else { return };
+        if !on || !focused || !idle || !s.loaded || s.status.pending.is_some() || !s.status.published() {
+            return;
+        }
+        let disk = s.last_fetch.and_then(|t| t.elapsed().ok()).unwrap_or(AUTO_FETCH);
+        let age = s.last_auto_fetch.map_or(disk, |t| t.elapsed().min(disk));
+        if age < AUTO_FETCH {
+            ctx.request_repaint_after(AUTO_FETCH - age);
+            return;
+        }
+        let Some(r) = s.refs.remote_for(s.status.upstream.as_deref()).map(|r| r.name.clone()) else { return };
+        s.last_auto_fetch = Some(Instant::now());
+        let root = s.info.root.clone();
+        // Silencioso: si no hay red, el usuario no tiene por qué enterarse.
+        self.eng.run(LaneId::Background, s.id, move |rep| {
+            let ok = ops::fetch(&root, &r, &Cancel::default(), |_| {}).is_ok();
+            rep.send(Event::BackgroundFetch(ok));
+        });
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        const C: Modifiers = Modifiers::COMMAND;
+        const CS: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+        let hit = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(m, k)));
+        let open = self.session.is_some();
+        let blocked = self.modal.is_some() || self.palette.is_some();
+        if hit(C, Key::K) {
+            self.cmds.push(Cmd::Palette(palette::Scope::All));
+        }
+        if blocked {
+            return;
+        }
+        if hit(C, Key::O) {
+            self.cmds.push(Cmd::PickFolder);
+        }
+        if hit(C, Key::Comma) {
+            self.modal = Some(Modal::settings(self));
+        }
+        if hit(C, Key::T) {
+            self.cmds.push(Cmd::Palette(palette::Scope::Repos));
+        }
+        if !open {
+            return;
+        }
+        for (m, k, c) in [
+            (CS, Key::B, Cmd::Palette(palette::Scope::Branches)),
+            (CS, Key::N, Cmd::Show(Box::new(Modal::NewBranch { name: String::new(), from: None }))),
+            (CS, Key::P, Cmd::Push { force: false }),
+            (CS, Key::L, Cmd::Pull),
+            (CS, Key::E, Cmd::OpenEditor(None)),
+            (C, Key::Num1, Cmd::Tab(Tab::Changes)),
+            (C, Key::Num2, Cmd::Tab(Tab::History)),
+            (C, Key::R, Cmd::Refresh),
+            (C, Key::B, Cmd::ToggleSidebar),
+        ] {
+            if hit(m, k) {
+                self.cmds.push(c);
+            }
+        }
+        if hit(C, Key::Enter) && changes::can_commit(self.session.as_ref().unwrap(), self.busy.is_some()) {
+            self.cmds.push(Cmd::Commit);
+        }
+    }
+
+    // ------------------------------------------------------------- pintado
+
+    pub fn draw(&mut self, ui: &mut Ui) {
+        let p = pal(ui);
+        let empty = self.session.is_none();
+        if self.cfg.sidebar && !(empty && self.cfg.repos.is_empty()) {
+            Panel::left("lateral")
+                .resizable(true)
+                .default_size(272.0)
+                .size_range(200.0..=440.0)
+                .frame(Frame::new().fill(p.bg))
+                .show(ui, |ui| sidebar::show(self, ui));
+        }
+        if empty {
+            let fill = if self.cfg.repos.is_empty() { p.bg } else { p.panel };
+            CentralPanel::default().frame(Frame::new().fill(fill)).show(ui, |ui| topbar::welcome(self, ui));
+        } else {
+            Panel::top("barra")
+                .exact_size(48.0)
+                .frame(Frame::new().fill(p.panel))
+                .show(ui, |ui| topbar::show(self, ui));
+            CentralPanel::default().frame(Frame::new().fill(p.panel)).show(ui, |ui| {
+                match self.session.as_ref().map(|s| s.tab) {
+                    Some(Tab::Changes) => changes::show(self, ui),
+                    Some(Tab::History) => history::show(self, ui),
+                    None => {}
+                }
+            });
+        }
+        let ctx = ui.ctx().clone();
+        palette::show(self, &ctx);
+        modals::show(self, &ctx);
+        self.draw_toasts(&ctx);
+    }
+
+    fn draw_toasts(&mut self, ctx: &egui::Context) {
+        let life = |t: &Toast| Duration::from_secs(if t.error.is_some() { 20 } else { 3 });
+        self.toasts.retain(|t| t.born.elapsed() < life(t));
+        if self.toasts.is_empty() {
+            return;
+        }
+        if let Some(next) = self.toasts.iter().map(|t| life(t).saturating_sub(t.born.elapsed())).min() {
+            ctx.request_repaint_after(next);
+        }
+        let mut close = None;
+        let mut detail = None;
+        egui::Area::new(Id::unique("avisos"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -16.0])
+            .order(egui::Order::Tooltip)
+            .show(ctx, |ui| {
+                let p = pal(ui);
+                for (i, t) in self.toasts.iter().enumerate() {
+                    let edge = if t.error.is_some() { p.del } else { p.line };
+                    let frame = Frame::popup(ui.style()).fill(p.raised).stroke(egui::Stroke::new(1.0, edge));
+                    frame.inner_margin(12.0).show(ui, |ui| {
+                        ui.set_max_width(400.0);
+                        ui.label(&t.text);
+                        if let Some(e) = &t.error {
+                            ui.horizontal(|ui| {
+                                if t.text != e.detail && widgets::Btn::new("Ver detalle").height(24.0).show(ui).clicked() {
+                                    detail = Some((i, e.clone()));
+                                }
+                                if widgets::Btn::new("Cerrar").kind(widgets::Kind::Ghost).height(24.0).show(ui).clicked() {
+                                    close = Some(i);
+                                }
+                            });
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+            });
+        if let Some((i, e)) = detail {
+            self.modal = Some(Modal::ErrorDetail(e));
+            close = Some(i);
+        }
+        if let Some(i) = close {
+            self.toasts.remove(i);
+        }
+    }
+
+    pub fn frame(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        self.pump();
+        self.tick(&ctx);
+        self.shortcuts(&ctx);
+        for f in ctx.input(|i| i.raw.dropped_files.clone()) {
+            self.open(f.path().to_owned());
+        }
+        self.draw(ui);
+        // Un comando puede encolar otro: se vacía hasta que no quede ninguno.
+        while !self.cmds.is_empty() {
+            for c in std::mem::take(&mut self.cmds) {
+                self.run(&ctx, c);
+            }
+            ctx.request_repaint();
+        }
+    }
+}
+
+pub fn pending_text(op: Pending, conflicts: usize) -> String {
+    match conflicts {
+        0 => format!("{} en curso, sin conflictos", op.label()),
+        1 => format!("{} en curso, 1 conflicto", op.label()),
+        n => format!("{} en curso, {n} conflictos", op.label()),
+    }
+}
+
+fn apply_theme(ctx: &egui::Context, t: Theme) {
+    ctx.set_theme(match t {
+        Theme::System => egui::ThemePreference::System,
+        Theme::Light => egui::ThemePreference::Light,
+        Theme::Dark => egui::ThemePreference::Dark,
+    });
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        self.frame(ui);
+        if let Some(r) = ui.ctx().input(|i| i.viewport().inner_rect) {
+            self.cfg.window = Some([r.width(), r.height()]);
+        }
+    }
+
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.cfg.save();
+    }
+}

@@ -1,0 +1,42 @@
+[package]
+name = "ramal"
+version = "0.1.0"
+edition = "2024"
+description = "Cliente Git de escritorio nativo, rápido y liviano"
+publish = false
+
+[lib]
+name = "ramal"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ramal"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "accesskit"] }
+egui = { version = "0.38", default-features = false }
+memmap2 = "0.9"
+notify = "9"
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+trash = "5"
+
+[dev-dependencies]
+png = "0.18"
+tempfile = "3"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+debug = false
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

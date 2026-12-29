@@ -1,0 +1,204 @@
+//! Varios repositorios a la vez: de dónde salen y en qué estado está cada uno.
+
+use crate::config::{Repo, home};
+use crate::git::cmd::{self, Cancel};
+use crate::git::status::name_of;
+use crate::git::{GitError, Result, ops, refs, status};
+use crate::leveldb;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Lo que se sabe de un repositorio sin preguntarle a git.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Meta {
+    /// Cuenta u organización del remoto.
+    pub owner: Option<String>,
+    /// Repositorio que lo contiene, si es un submódulo.
+    pub parent: Option<String>,
+    pub web: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Summary {
+    pub branch: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    pub changes: usize,
+    pub conflicts: usize,
+    /// La carpeta ya no está o dejó de ser un repositorio.
+    pub missing: bool,
+}
+
+impl Summary {
+    pub fn of(st: &status::Status) -> Self {
+        Self {
+            branch: st.branch.clone(),
+            ahead: st.ahead,
+            behind: st.behind,
+            changes: st.files.len(),
+            conflicts: st.conflicts(),
+            missing: false,
+        }
+    }
+
+    pub fn pending(&self) -> bool {
+        self.ahead > 0 || self.behind > 0 || self.changes > 0
+    }
+}
+
+/// Carpeta de git de un repositorio; en un submódulo, `.git` es un archivo que la nombra.
+fn git_dir(root: &Path) -> Option<PathBuf> {
+    let dot = root.join(".git");
+    if dot.is_dir() {
+        return Some(dot);
+    }
+    let text = std::fs::read_to_string(&dot).ok()?;
+    let dir = root.join(text.trim().strip_prefix("gitdir:")?.trim());
+    // Un worktree guarda la configuración en el repositorio principal.
+    match std::fs::read_to_string(dir.join("commondir")) {
+        Ok(c) => Some(dir.join(c.trim())),
+        Err(_) => Some(dir),
+    }
+}
+
+fn origin(config: &str) -> Option<&str> {
+    let mut first = None;
+    let mut section = "";
+    for l in config.lines().map(str::trim) {
+        if l.starts_with('[') {
+            section = l;
+        } else if section.starts_with("[remote ")
+            && let Some((k, v)) = l.split_once('=')
+            && k.trim() == "url"
+        {
+            if section == "[remote \"origin\"]" {
+                return Some(v.trim());
+            }
+            first = first.or(Some(v.trim()));
+        }
+    }
+    first
+}
+
+pub fn meta(root: &Path) -> Meta {
+    let config = git_dir(root).and_then(|d| std::fs::read_to_string(d.join("config")).ok()).unwrap_or_default();
+    let web = origin(&config).and_then(refs::web_url);
+    let owner = web.as_ref().and_then(|w| w.splitn(5, '/').nth(3)).map(str::to_owned);
+    let parent = root.ancestors().skip(1).find(|a| a.join(".git").exists()).map(name_of);
+    Meta { owner, parent, web }
+}
+
+pub fn summary(root: &Path) -> Summary {
+    let args =
+        ["status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all", "--ignore-submodules=dirty"];
+    match root.join(".git").exists().then(|| cmd::read(root, &args)) {
+        Some(Ok(out)) => Summary::of(&status::parse(&out)),
+        _ => Summary { missing: true, ..Default::default() },
+    }
+}
+
+/// Reparte el trabajo entre unos pocos hilos. `f` se llama una vez por elemento.
+pub fn for_each<T: Sync>(items: &[T], threads: usize, f: impl Fn(usize, &T) + Sync) {
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..threads.min(items.len()) {
+            s.spawn(|| {
+                while let Some((i, x)) = Some(next.fetch_add(1, Ordering::Relaxed)).and_then(|i| Some((i, items.get(i)?))) {
+                    f(i, x);
+                }
+            });
+        }
+    });
+}
+
+/// Busca cambios en el remoto de un repositorio. `None` si no tiene remoto.
+pub fn fetch(root: &Path, cancel: &Cancel) -> Option<Result<()>> {
+    let list = cmd::read_text(root, &["remote"]).unwrap_or_default();
+    let remote = list.lines().find(|r| *r == "origin").or_else(|| list.lines().next())?.to_owned();
+    Some(ops::fetch(root, &remote, cancel, |_| {}))
+}
+
+// ---------------------------------------------------------------- de dónde salen
+
+fn desktop_dir() -> PathBuf {
+    let base = if cfg!(target_os = "macos") {
+        home().join("Library/Application Support/GitHub Desktop")
+    } else if cfg!(windows) {
+        std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default().join("GitHub Desktop")
+    } else {
+        home().join(".config/GitHub Desktop")
+    };
+    base.join("IndexedDB/file__0.indexeddb.leveldb")
+}
+
+pub fn has_desktop() -> bool {
+    desktop_dir().is_dir()
+}
+
+/// Lista de repositorios de GitHub Desktop, con sus alias. Solo se leen la ruta
+/// y el alias; los que ya no existen en disco se omiten.
+pub fn from_desktop() -> Result<Vec<Repo>> {
+    desktop_at(&desktop_dir())
+}
+
+pub fn desktop_at(dir: &Path) -> Result<Vec<Repo>> {
+    let all = leveldb::values(dir).map_err(|e| GitError::new(format!("No se pudo leer GitHub Desktop: {e}")))?;
+    let mut v: Vec<Repo> = all
+        .iter()
+        .filter(|v| leveldb::has(v, "gitHubRepositoryID"))
+        .filter_map(|v| {
+            let path = PathBuf::from(leveldb::text(v, "path")?);
+            let alias = leveldb::text(v, "alias").filter(|a| !a.trim().is_empty());
+            path.join(".git").exists().then_some(Repo { path, alias, pinned: false })
+        })
+        .collect();
+    v.sort_by(|a, b| a.path.cmp(&b.path));
+    v.dedup_by(|a, b| a.path == b.path);
+    Ok(v)
+}
+
+/// Repositorios dentro de una carpeta, incluidos los submódulos.
+pub fn scan(dir: &Path) -> Vec<PathBuf> {
+    const SKIP: [&str; 7] = ["node_modules", "target", "dist", "build", "vendor", "Library", "Pods"];
+    let mut found = Vec::new();
+    let mut stack = vec![(dir.to_owned(), 0)];
+    while let Some((d, depth)) = stack.pop() {
+        if d.join(".git").exists() {
+            found.push(d.clone());
+        }
+        if depth >= 7 {
+            continue;
+        }
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            // `file_type` no sigue enlaces: así no hay ciclos.
+            if e.file_type().is_ok_and(|t| t.is_dir()) && !name.starts_with('.') && !SKIP.contains(&&*name) {
+                stack.push((e.path(), depth + 1));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origin_wins_over_other_remotes() {
+        let c = "[core]\n\turl = no\n[remote \"otro\"]\n\turl = git@h.com:x/y\n[remote \"origin\"]\n\turl = git@github.com:Org/a.git\n";
+        assert_eq!(origin(c), Some("git@github.com:Org/a.git"));
+        assert_eq!(origin("[remote \"otro\"]\nurl=z"), Some("z"));
+        assert_eq!(origin("[core]\n"), None);
+    }
+
+    #[test]
+    fn every_item_runs_once() {
+        let n = AtomicUsize::new(0);
+        for_each(&[1usize; 500], 6, |_, x| _ = n.fetch_add(*x, Ordering::Relaxed));
+        assert_eq!(n.into_inner(), 500);
+        for_each::<u8>(&[], 6, |_, _| unreachable!());
+    }
+}

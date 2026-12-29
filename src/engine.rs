@@ -1,0 +1,167 @@
+//! Trabajo en segundo plano. La interfaz nunca espera a git.
+//!
+//! Cada carril es un hilo. Los de lectura conservan solo el último pedido: al
+//! recorrer una lista rápido no se acumulan diffs que ya nadie va a mirar.
+
+use crate::git::cmd::Progress;
+use crate::git::diff::Diff;
+use crate::git::history::{Detail, Page};
+use crate::git::refs::Refs;
+use crate::git::status::{RepoInfo, Status};
+use crate::git::{GitError, Result};
+use crate::github::{Accounts, HostedRepo, LoginCode};
+use crate::config::Repo;
+use crate::repos::{Meta, Summary};
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+type Job = Box<dyn FnOnce() + Send>;
+
+struct Lane {
+    shared: Arc<(Mutex<VecDeque<Job>>, Condvar)>,
+    latest_only: bool,
+}
+
+impl Lane {
+    fn new(name: &str, latest_only: bool) -> Self {
+        let shared = Arc::new((Mutex::new(VecDeque::<Job>::new()), Condvar::new()));
+        let s = shared.clone();
+        std::thread::Builder::new()
+            .name(name.into())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                loop {
+                    let mut q = s.0.lock().unwrap();
+                    let job = loop {
+                        match q.pop_front() {
+                            Some(j) => break j,
+                            None => q = s.1.wait(q).unwrap(),
+                        }
+                    };
+                    drop(q);
+                    job();
+                }
+            })
+            .expect("no se pudo crear el hilo");
+        Self { shared, latest_only }
+    }
+
+    fn submit(&self, job: Job) {
+        let mut q = self.shared.0.lock().unwrap();
+        if self.latest_only {
+            q.clear();
+        }
+        q.push_back(job);
+        self.shared.1.notify_one();
+    }
+}
+
+/// Qué diff se está mostrando.
+#[derive(Clone, PartialEq, Debug)]
+pub enum DiffKey {
+    Worktree { path: String },
+    Commit { sha: String, path: String },
+}
+
+pub enum Event {
+    Opened { path: PathBuf, result: Result<RepoInfo> },
+    Status { result: Result<Status>, took: Duration },
+    Refs(Result<Refs>),
+    Log { query: String, skip: usize, result: Result<Page>, unpushed: Vec<Box<str>> },
+    Detail(Result<Detail>),
+    Diff { key: DiffKey, result: Result<Diff>, sizes: (Option<u64>, Option<u64>) },
+    Progress(Progress),
+    Done { result: Result<Outcome> },
+    BackgroundFetch(bool),
+    FilesChanged,
+    Hosted(Result<Vec<HostedRepo>>),
+    Identity(String, String),
+    /// Dueño y repositorio padre de cada uno; llega antes que los estados.
+    Metas(HashMap<PathBuf, Meta>),
+    Summary(PathBuf, Summary),
+    /// Terminó de buscar cambios en uno de los repositorios.
+    FetchStep,
+    FetchDone(Vec<(PathBuf, GitError)>),
+    Imported(Result<Vec<Repo>>),
+    Scanned(PathBuf, Vec<PathBuf>),
+    Accounts(Accounts),
+    Login(LoginCode),
+    LoginDone(Result<()>),
+}
+
+/// Qué hacer en la interfaz cuando una operación termina bien.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Outcome {
+    Quiet,
+    Toast(String),
+    Committed,
+    /// Se deshizo un commit: su mensaje vuelve al borrador.
+    Uncommitted(String),
+    Message(String),
+    Cloned(PathBuf),
+    Fetched(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LaneId {
+    Status,
+    Log,
+    Diff,
+    Detail,
+    Ops,
+    Background,
+    Repos,
+    Sync,
+}
+
+pub struct Engine {
+    lanes: [Lane; 8],
+    tx: Sender<(u64, Event)>,
+    pub rx: Receiver<(u64, Event)>,
+    ctx: egui::Context,
+}
+
+/// Envía eventos a la interfaz y la despierta. `session` identifica el
+/// repositorio abierto, para ignorar respuestas de uno anterior.
+#[derive(Clone)]
+pub struct Reply {
+    tx: Sender<(u64, Event)>,
+    ctx: egui::Context,
+    session: u64,
+}
+
+impl Reply {
+    pub fn send(&self, e: Event) {
+        let _ = self.tx.send((self.session, e));
+        self.ctx.request_repaint();
+    }
+}
+
+impl Engine {
+    pub fn new(ctx: egui::Context) -> Self {
+        let (tx, rx) = channel();
+        let lanes = [
+            Lane::new("status", true),
+            Lane::new("log", true),
+            Lane::new("diff", true),
+            Lane::new("detail", true),
+            Lane::new("ops", false),
+            Lane::new("background", false),
+            Lane::new("repos", true),
+            Lane::new("sync", false),
+        ];
+        Self { lanes, tx, rx, ctx }
+    }
+
+    pub fn reply(&self, session: u64) -> Reply {
+        Reply { tx: self.tx.clone(), ctx: self.ctx.clone(), session }
+    }
+
+    pub fn run(&self, lane: LaneId, session: u64, job: impl FnOnce(&Reply) + Send + 'static) {
+        let r = self.reply(session);
+        self.lanes[lane as usize].submit(Box::new(move || job(&r)));
+    }
+}

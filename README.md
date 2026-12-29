@@ -1,0 +1,64 @@
+# Ramal
+
+Cliente Git de escritorio nativo, en Rust. Sin Electron ni navegador embebido.
+
+## Usar
+
+```bash
+scripts/bundle.sh          # compila y arma dist/Ramal.app
+cargo run --release -- .   # abre la carpeta actual sin empaquetar
+```
+
+| Atajo | Acción |
+| --- | --- |
+| ⌘K | Buscar rama, repositorio o acción |
+| ⌘T / ⇧⌘B | Cambiar de repositorio / de rama |
+| ⌘1 / ⌘2 | Cambios / Historial |
+| ⌘↩ | Commit |
+| ⇧⌘L / ⇧⌘P | Traer / Enviar |
+| ⇧⌘N | Nueva rama |
+| ⇧⌘E | Abrir en el editor |
+| ⌘B | Mostrar u ocultar el panel lateral |
+
+En el diff, clic en la barra ámbar incluye o quita un bloque del commit; clic o
+arrastre sobre los números, líneas sueltas. Clic derecho para descartar.
+
+## Varios repositorios
+
+El panel lateral lista todos, con su estado: `•3` archivos cambiados, `↓2` commits
+por traer, `↑1` por enviar. El botón `+` importa la lista de GitHub Desktop (con
+alias), busca repositorios en una carpeta, clona o crea. El estado se relee al
+volver a la ventana; los commits por traer, con «Buscar cambios en todos».
+
+## Cuenta
+
+Usa la sesión de GitHub CLI (`gh`), o la inicia desde la app con un código en
+github.com. Ramal no ve la contraseña ni guarda el token.
+
+## Cómo está hecho
+
+- `src/git/`: motor. Llama al `git` del sistema, así respeta hooks, credenciales, firma y LFS. No depende de la interfaz.
+- `src/engine.rs`: hilos de trabajo. La interfaz nunca espera a git, y las lecturas conservan solo el último pedido.
+- `src/repos.rs`: lista de repositorios, su estado en paralelo e importación (`src/leveldb.rs` lee la base de GitHub Desktop, solo lectura).
+- `src/github.rs`: cuenta, a través de `gh`.
+- `src/watcher.rs`: detecta cambios en disco; en reposo no se ejecuta nada.
+- `src/ui/`: interfaz con egui. Listas y diffs dibujan solo lo visible.
+- `src/highlight.rs`: colores de sintaxis, sin gramáticas en memoria.
+
+Reglas que conviene no romper:
+
+- Al hacer commit se rearma el índice con lo elegido en pantalla. Lo que el usuario no vio nunca entra (`patch::remap`).
+- Todo descarte deja antes una copia en la Papelera.
+- `GIT_LITERAL_PATHSPECS` solo va en comandos que reciben rutas: `git stash -u` falla en silencio con él.
+- `status` usa `--ignore-submodules=dirty`; sin eso, un repositorio con muchos submódulos tarda casi 1 s en vez de 12 ms.
+
+## Pruebas
+
+```bash
+cargo test                                            # motor, contra repositorios temporales
+cargo run --release --example bench -- <repo> <archivo modificado>
+cargo run --release --example bench -- lista <carpeta>
+cargo run --example capture -- <repo> <carpeta> <guion>   # maneja la app real y guarda capturas
+```
+
+Probado en macOS (Apple Silicon). El código contempla Windows y Linux, pero ahí no se ha probado.

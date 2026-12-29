@@ -1,0 +1,13 @@
+//! Ramal: cliente Git de escritorio nativo.
+//!
+//! `git` es el motor (sin dependencias de interfaz) y `ui` la aplicación egui.
+
+pub mod config;
+pub mod engine;
+pub mod git;
+pub mod github;
+pub mod highlight;
+pub mod leveldb;
+pub mod repos;
+pub mod ui;
+pub mod watcher;
