@@ -5,6 +5,7 @@
 pub mod av;
 pub mod cli;
 pub mod config;
+pub mod desktop;
 pub mod engine;
 pub mod git;
 pub mod github;
@@ -14,5 +15,6 @@ pub mod markdown;
 pub mod media;
 pub mod repos;
 pub mod secrets;
+pub mod sync;
 pub mod ui;
 pub mod watcher;

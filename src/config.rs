@@ -58,6 +58,10 @@ pub struct Config {
     pub editor: String,
     pub clone_dir: Option<PathBuf>,
     pub window: Option<[f32; 2]>,
+    /// Al cerrar la ventana, seguir trabajando oculta.
+    pub background: bool,
+    /// Animación al abrir.
+    pub splash: bool,
     /// Avisar si un commit parece incluir credenciales.
     pub check_secrets: bool,
     /// El archivo en disco tenía algo ilegible.
@@ -84,6 +88,8 @@ impl Default for Config {
             editor: String::new(),
             clone_dir: None,
             window: None,
+            background: true,
+            splash: true,
             check_secrets: true,
             damage: None,
             stamp: None,
@@ -157,7 +163,7 @@ impl Config {
         serde_json::from_value(good).unwrap_or_default()
     }
 
-    /// Toma la lista de repositorios si otro proceso (`ramal alias`, …) la cambió.
+    /// Toma lo que otro proceso (`ramal alias`, `ramal config`…) haya cambiado.
     pub fn sync(&mut self) -> bool {
         let now = modified();
         if now.is_none() || now == self.stamp {
@@ -169,7 +175,8 @@ impl Config {
             // Lo que hay en memoria está completo: vale más que lo rescatado.
             return false;
         }
-        (self.repos, self.recent, self.current) = (disk.repos, disk.recent, disk.current);
+        // La app guarda cada cambio al hacerlo, así que lo del disco es lo último.
+        *self = Self { window: self.window, ..disk };
         true
     }
 

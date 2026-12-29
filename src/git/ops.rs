@@ -265,6 +265,24 @@ pub fn delete_branch(root: &Path, name: &str) -> Result<()> {
     cmd::write(root, &["branch", "-D", name]).map(drop)
 }
 
+/// Adelanta la rama hasta su remoto solo si no hay nada propio que mezclar.
+pub fn fast_forward(root: &Path) -> Result<()> {
+    cmd::write(root, &["merge", "--ff-only", "-q", "@{upstream}"]).map(drop)
+}
+
+/// Un commit con más de un padre.
+pub fn is_merge(root: &Path, sha: &str) -> Result<bool> {
+    let line = cmd::read_text(root, &["rev-list", "--parents", "-n1", sha, "--"])?;
+    Ok(line.split(' ').count() > 2)
+}
+
+/// Define la dirección de `origin`, exista o no.
+pub fn set_origin(root: &Path, url: &str) -> Result<()> {
+    let known = cmd::read_text(root, &["remote"])?.lines().any(|r| r == "origin");
+    let action = if known { "set-url" } else { "add" };
+    cmd::write(root, &["remote", action, "origin", "--", url]).map(drop)
+}
+
 pub fn merge(root: &Path, name: &str) -> Result<()> {
     cmd::write(root, &["merge", "--no-edit", name]).map(drop)
 }
@@ -335,6 +353,15 @@ pub fn stash_drop(root: &Path, sha: &str) -> Result<()> {
 
 pub fn fetch(root: &Path, remote: &str, cancel: &Cancel, on: impl FnMut(Progress)) -> Result<()> {
     cmd::write_progress(root, &["fetch", "--progress", "--prune", remote], cancel, on)
+}
+
+/// Consulta de fondo: nadie la pidió, así que solo trae las referencias. Ni
+/// recorre submódulos ni aprovecha para compactar el repositorio.
+pub fn fetch_quiet(root: &Path, remote: &str, cancel: &Cancel) -> Result<()> {
+    let slow = ["-c", "http.lowSpeedLimit=500", "-c", "http.lowSpeedTime=20"];
+    let mut a = slow.to_vec();
+    a.extend(["fetch", "--quiet", "--prune", "--no-recurse-submodules", "--no-auto-maintenance", remote]);
+    cmd::write_progress(root, &a, cancel, |_| {})
 }
 
 pub fn pull(root: &Path, cancel: &Cancel, on: impl FnMut(Progress)) -> Result<()> {

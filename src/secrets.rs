@@ -221,6 +221,27 @@ fn added(d: &Diff, on: impl Fn(usize) -> bool) -> impl Iterator<Item = (u32, &st
     (0..d.lines.len()).filter(move |&i| d.lines[i].kind == LineKind::Add && on(i)).map(|i| (d.lines[i].new, d.text(i)))
 }
 
+/// Revisa lo que agrega un parche, que puede abarcar varios archivos.
+pub fn scan_patch(patch: &str) -> Vec<Finding> {
+    let (mut path, mut line, mut v) = (String::new(), 0u32, Vec::new());
+    for l in patch.lines() {
+        if let Some(p) = l.strip_prefix("+++ ") {
+            path = p.trim_matches('"').trim_start_matches("b/").to_owned();
+        } else if l.starts_with("@@") {
+            let start = l.split(' ').find_map(|p| p.strip_prefix('+')).and_then(|p| p.split(',').next());
+            line = start.and_then(|n| n.parse().ok()).unwrap_or(1);
+        } else if let Some(t) = l.strip_prefix('+') {
+            if let Some(what) = check_line(t, bare(&path)) {
+                v.push(Finding { path: path.clone(), line, what });
+            }
+            line += 1;
+        } else if l.starts_with(' ') {
+            line += 1;
+        }
+    }
+    v
+}
+
 pub fn scan(root: &Path, unborn: bool, t: &Target) -> Vec<Finding> {
     let all = Mutex::new(Vec::new());
     repos::for_each(&t.files, 6, |_, f| {

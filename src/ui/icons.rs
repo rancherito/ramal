@@ -172,24 +172,3 @@ pub fn draw(p: &Painter, center: Pos2, size: f32, icon: Icon, color: Color32) {
         }
     }
 }
-
-/// Marca de la app: un desvío que sale de la vía principal.
-pub fn logo(p: &Painter, rect: Rect, accent: Color32, track: Color32) {
-    let k = rect.width() / 32.0;
-    let at = |x: f32, y: f32| rect.min + vec2(x, y) * k;
-    let w = 4.0 * k;
-    p.line_segment([at(10.0, 3.0), at(10.0, 29.0)], Stroke::new(w, track));
-    let curve: Vec<Pos2> = (0..=16)
-        .map(|i| {
-            let t = i as f32 / 16.0;
-            let (a, b, c, d) = ((10.0, 24.0), (10.0, 15.0), (23.0, 18.0), (23.0, 9.0));
-            let u = 1.0 - t;
-            let f = |a: f32, b: f32, c: f32, d: f32| {
-                u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d
-            };
-            at(f(a.0, b.0, c.0, d.0), f(a.1, b.1, c.1, d.1))
-        })
-        .collect();
-    p.add(Shape::line(curve, Stroke::new(w, accent)));
-    p.circle_filled(at(23.0, 8.0), 4.6 * k, accent);
-}

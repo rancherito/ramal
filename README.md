@@ -28,7 +28,12 @@ arrastre sobre los números, líneas sueltas. Clic derecho para descartar.
 El panel lateral lista todos, con su estado: `•3` archivos cambiados, `↓2` commits
 por traer, `↑1` por enviar. El botón `+` importa la lista de GitHub Desktop (con
 alias), busca repositorios en una carpeta, clona o crea. El estado se relee al
-volver a la ventana; los commits por traer, con «Buscar cambios en todos».
+volver a la ventana.
+
+Al abrir un repositorio se consulta su remoto en segundo plano, si la última
+consulta tiene más de un minuto; luego cada 10 minutos. Pasar de largo por la
+lista no consulta nada, y tras un fallo se espera cada vez más. Para los demás,
+«Buscar cambios en todos». La decisión está en `src/sync.rs`.
 
 ## Línea de comandos
 
@@ -40,7 +45,20 @@ ramal repos --pending
 ramal status -r "web - docs"
 ramal commit -r "web - docs" -m "docs: corrige enlace" DEMOS.md
 ramal push -r "web - docs"
+ramal pull --all        # adelanta los atrasados que estén limpios
+ramal app status
 ```
+
+Cubre todo lo que hace la app. Lo difícil de revertir (forzar un envío, borrar
+ramas o borradores, abortar, publicar en abierto) sale con código 3 y explica su
+efecto hasta que se repite con `--yes`.
+
+## En segundo plano
+
+Cerrar la ventana, ⌘W o ⌘Q la ocultan: Ramal sigue consultando los remotos del
+repositorio abierto, los recientes y los fijados, y muestra en el Dock cuántos
+tienen commits por traer. Para salir por completo, ⌥⌘Q o «Salir» en el Dock. Se
+desactiva en Ajustes. En Windows y Linux la ventana se minimiza.
 
 ## Vista previa
 
@@ -76,6 +94,9 @@ github.com. Ramal no ve la contraseña ni guarda el token.
 - `src/repos.rs`: lista de repositorios, su estado en paralelo e importación (`src/leveldb.rs` lee la base de GitHub Desktop, solo lectura).
 - `src/github.rs`: cuenta, a través de `gh`.
 - `src/watcher.rs`: detecta cambios en disco; en reposo no se ejecuta nada.
+- `src/desktop.rs`: ocultarse, menú y Dock.
+- `src/ui/logo.rs`: la marca, con las mismas formas que `scripts/icon.py`.
+- `src/ui/splash.rs`: animación al abrir, con el mesh de Suite portado a OpenGL.
 - `src/ui/`: interfaz con egui. Listas y diffs dibujan solo lo visible.
 - `src/highlight.rs`: colores de sintaxis, sin gramáticas en memoria.
 

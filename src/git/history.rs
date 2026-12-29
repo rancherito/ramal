@@ -196,6 +196,54 @@ pub fn search(root: &Path, rev: &str, query: &str) -> Result<Page> {
     Ok(Page { commits, graph: Graph::default(), complete: true })
 }
 
+/// Commits que tocaron un archivo, siguiendo sus cambios de nombre.
+pub fn of_file(root: &Path, path: &str, max: usize) -> Result<Vec<Commit>> {
+    let n = format!("-n{max}");
+    let mut v = Vec::new();
+    cmd::read_records(root, &["log", "-z", "--follow", "--decorate=full", DATE, FORMAT, &n, "HEAD", "--", path], |r| {
+        v.extend(parse(r));
+        true
+    })?;
+    Ok(v)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Blame {
+    pub line: u32,
+    pub sha: String,
+    pub author: String,
+    pub time: i64,
+    pub text: String,
+}
+
+/// Quién cambió por última vez cada línea, con lo que hay en disco.
+pub fn blame(root: &Path, path: &str, lines: Option<(u32, u32)>) -> Result<Vec<Blame>> {
+    let range = lines.map(|(a, b)| format!("-L{a},{b}"));
+    let mut args = vec!["blame", "--line-porcelain"];
+    args.extend(range.as_deref());
+    args.extend(["--", path]);
+    let out = cmd::read(root, &args)?;
+    let text = String::from_utf8_lossy(&out);
+    let mut v: Vec<Blame> = Vec::new();
+    let (mut sha, mut line, mut author, mut time) = (String::new(), 0, String::new(), 0);
+    for l in text.lines() {
+        if let Some(code) = l.strip_prefix('\t') {
+            let (sha, author) = (std::mem::take(&mut sha), std::mem::take(&mut author));
+            v.push(Blame { line, sha, author, time, text: code.to_owned() });
+        } else if let Some(a) = l.strip_prefix("author ") {
+            author = a.to_owned();
+        } else if let Some(t) = l.strip_prefix("author-time ") {
+            time = t.parse().unwrap_or(0);
+        } else if sha.is_empty() {
+            // Primera línea de cada bloque: SHA, línea de origen y línea actual.
+            let mut f = l.split(' ');
+            sha = f.next().unwrap_or("").to_owned();
+            line = f.nth(1).and_then(|n| n.parse().ok()).unwrap_or(0);
+        }
+    }
+    Ok(v)
+}
+
 /// Commits que aún no están en el remoto.
 pub fn unpushed(root: &Path) -> Vec<Box<str>> {
     cmd::read_text(root, &["rev-list", "-n1000", "@{upstream}..HEAD", "--"])

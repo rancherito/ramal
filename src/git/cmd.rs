@@ -30,6 +30,8 @@ impl GitError {
             "El remoto tiene commits que no tienes. Trae los cambios antes de enviar."
         } else if has("authentication failed") || has("could not read username") || has("permission denied (publickey") {
             "El remoto rechazó tus credenciales. Revisa tu llave SSH o tu sesión de GitHub."
+        } else if has("does not appear to be a git repository") || has("could not read from remote repository") {
+            "No se pudo leer el remoto. Revisa su dirección y que tengas acceso."
         } else if has("repository not found") {
             "No existe ese repositorio o tu cuenta no tiene acceso."
         } else if has("could not resolve host") || has("connection timed out") || has("network is unreachable") {
@@ -284,6 +286,18 @@ pub fn write_input(repo: &Path, args: &[&str], input: &[u8]) -> Result<String> {
     }
 }
 
+/// Pide terminar en vez de matar: así git borra sus archivos `.lock` y el
+/// repositorio no queda bloqueado.
+fn stop(c: &mut Child) {
+    #[cfg(unix)]
+    // SAFETY: es un hijo nuestro que aún no se ha recogido, así que su número sigue siendo suyo.
+    unsafe {
+        libc::kill(c.id() as libc::pid_t, libc::SIGTERM);
+    }
+    #[cfg(not(unix))]
+    let _ = c.kill();
+}
+
 /// Permite cancelar una operación de red desde la interfaz.
 #[derive(Clone, Default)]
 pub struct Cancel(Arc<Mutex<CancelState>>);
@@ -299,7 +313,7 @@ impl Cancel {
         let mut s = self.0.lock().unwrap();
         s.cancelled = true;
         if let Some(c) = &mut s.child {
-            let _ = c.kill();
+            stop(c);
         }
     }
 
@@ -307,7 +321,7 @@ impl Cancel {
     pub fn adopt(&self, mut child: Child) {
         let mut s = self.0.lock().unwrap();
         if s.cancelled {
-            let _ = child.kill();
+            stop(&mut child);
         }
         s.child = Some(child);
     }
@@ -373,7 +387,7 @@ pub fn write_progress(
     {
         let mut s = cancel.0.lock().unwrap();
         if s.cancelled {
-            let _ = child.kill();
+            stop(&mut child);
         }
         s.child = Some(child);
     }

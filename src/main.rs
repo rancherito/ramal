@@ -27,5 +27,11 @@ fn main() -> eframe::Result {
             .with_title_shown(false),
         ..Default::default()
     };
-    eframe::run_native("Ramal", options, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx, open)))))
+    let start = move |cc: &eframe::CreationContext<'_>| {
+        let mut app = App::new(&cc.egui_ctx, open);
+        app.resident = true;
+        app.start_splash();
+        Ok(Box::new(app) as Box<dyn eframe::App>)
+    };
+    eframe::run_native("Ramal", options, Box::new(start))
 }

@@ -47,7 +47,7 @@ impl Summary {
 }
 
 /// Carpeta de git de un repositorio; en un submódulo, `.git` es un archivo que la nombra.
-fn git_dir(root: &Path) -> Option<PathBuf> {
+pub fn git_dir(root: &Path) -> Option<PathBuf> {
     let dot = root.join(".git");
     if dot.is_dir() {
         return Some(dot);
@@ -111,10 +111,20 @@ pub fn for_each<T: Sync>(items: &[T], threads: usize, f: impl Fn(usize, &T) + Sy
     });
 }
 
+/// Última consulta al remoto que salió bien. Una fallida deja el archivo vacío.
+pub fn fetched_at(git_dir: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(git_dir.join("FETCH_HEAD")).ok().filter(|m| m.len() > 0)?.modified().ok()
+}
+
+/// El remoto habitual: `origin`, o el primero.
+pub fn remote_name(root: &Path) -> Option<String> {
+    let list = cmd::read_text(root, &["remote"]).unwrap_or_default();
+    list.lines().find(|r| *r == "origin").or_else(|| list.lines().next()).map(str::to_owned)
+}
+
 /// Busca cambios en el remoto de un repositorio. `None` si no tiene remoto.
 pub fn fetch(root: &Path, cancel: &Cancel) -> Option<Result<()>> {
-    let list = cmd::read_text(root, &["remote"]).unwrap_or_default();
-    let remote = list.lines().find(|r| *r == "origin").or_else(|| list.lines().next())?.to_owned();
+    let remote = remote_name(root)?;
     Some(ops::fetch(root, &remote, cancel, |_| {}))
 }
 

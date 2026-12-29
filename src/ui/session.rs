@@ -11,6 +11,7 @@ use crate::git::patch::{self, Direction};
 use crate::git::refs::{Refs, web_url};
 use crate::git::status::{FileChange, FileKind, RepoInfo, Status};
 use crate::secrets::Target;
+use crate::sync;
 use crate::watcher::RepoWatcher;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -168,7 +169,9 @@ pub struct Session {
     pub last_refresh: Instant,
     pub cost: Duration,
     pub last_fetch: Option<SystemTime>,
-    pub last_auto_fetch: Option<Instant>,
+    pub opened_at: Instant,
+    /// Cuán vieja puede ser la última consulta antes de repetirla.
+    pub fresh_for: Duration,
 }
 
 /// Se puede incluir en un commit (un repositorio anidado, no).
@@ -202,14 +205,15 @@ impl Session {
             last_refresh: Instant::now(),
             cost: Duration::ZERO,
             last_fetch: None,
-            last_auto_fetch: None,
+            opened_at: Instant::now(),
+            fresh_for: sync::ON_OPEN,
         }
     }
 
     pub fn set_refs(&mut self, refs: Refs) {
         self.web = refs.remote_for(self.status.upstream.as_deref()).and_then(|r| web_url(&r.url));
         self.refs = Arc::new(refs);
-        self.last_fetch = std::fs::metadata(self.info.common_dir.join("FETCH_HEAD")).and_then(|m| m.modified()).ok();
+        self.last_fetch = crate::repos::fetched_at(&self.info.common_dir).max(self.last_fetch);
     }
 
     /// Adopta un estado nuevo. Devuelve si cambió HEAD.

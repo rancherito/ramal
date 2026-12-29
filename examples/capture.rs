@@ -72,6 +72,7 @@ impl Driver {
             return;
         }
         let Some(line) = self.steps.get(self.at).cloned() else {
+            self.app.resident = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         };
@@ -134,6 +135,11 @@ impl Driver {
                 self.queue.push(vec![ev(true)]);
                 self.queue.push(vec![ev(false), Event::ModifiersChanged(Modifiers::NONE)]);
             }
+            // Como el botón rojo de la ventana.
+            "close" => {
+                self.app.resident = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
             "wait" => self.until = Instant::now() + Duration::from_millis(nums[0] as u64),
             "size" => ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(nums[0], nums[1]))),
             "sh" => {
@@ -166,6 +172,10 @@ impl Driver {
 }
 
 impl eframe::App for Driver {
+    fn logic(&mut self, ctx: &egui::Context, f: &mut eframe::Frame) {
+        eframe::App::logic(&mut self.app, ctx, f);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, f: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         eframe::App::ui(&mut self.app, ui, f);
@@ -217,7 +227,10 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             cc.egui_ctx.enable_accesskit();
-            let app = App::new(&cc.egui_ctx, repo);
+            let mut app = App::new(&cc.egui_ctx, repo);
+            if std::env::var_os("RAMAL_SPLASH").is_some() {
+                app.start_splash();
+            }
             Ok(Box::new(Driver { app, steps, at: 0, out, queue: vec![], until: Instant::now(), shot: None, nodes: HashMap::new(), tries: 0 }))
         }),
     )

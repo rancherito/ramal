@@ -212,6 +212,11 @@ fn repo(app: &mut App, i: usize, ui: &mut Ui) {
     }
     let y = rect.center().y;
     let mut right = r2.right() - 9.0;
+    if app.quiet.values().any(|q| q.root == r.path) {
+        let c = Rect::from_center_size(pos2(right - 5.0, y), vec2(11.0, 11.0));
+        egui::Spinner::new().color(p.dim).paint_at(ui, c);
+        right -= 18.0;
+    }
     if let Some(s) = sum.filter(|s| !s.missing) {
         let mut mark = |text: String, color| {
             let g = widgets::galley(ui, &text, 11.0, SEMIBOLD, color, 60.0);
@@ -250,8 +255,8 @@ fn repo(app: &mut App, i: usize, ui: &mut Ui) {
     let (path, pinned, alias) = (r.path.clone(), r.pinned, r.alias.clone().unwrap_or_default());
     let web = known.and_then(|k| k.meta.web.clone());
     let cmds = &mut app.cmds;
-    if resp.clicked() && !missing && !current {
-        cmds.push(Cmd::Open(path.clone()));
+    if resp.clicked() && !missing {
+        cmds.push(if current { Cmd::Touch } else { Cmd::Open(path.clone()) });
     }
     resp.context_menu(|ui| {
         if widgets::item(ui, if pinned { "Quitar de Fijados" } else { "Fijar arriba" }, true) {

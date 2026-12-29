@@ -6,7 +6,7 @@ use super::palette::Scope;
 use super::session::{Session, Tab};
 use super::theme::{SEMIBOLD, pal};
 use super::widgets::{self, Btn, Kind};
-use super::{App, Cmd};
+use super::{App, Cmd, logo};
 use crate::github::Accounts;
 use egui::{Align, Layout, Popup, Rect, Sense, Ui, UiBuilder, pos2, vec2};
 
@@ -49,7 +49,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let more = widgets::icon_btn(ui, Icon::More, "Más acciones", false);
             Popup::menu(&more).show(|ui| menu(s, app.busy.is_some(), cmds, ui));
-            sync(s, app.busy.as_ref(), app.accounts.as_ref(), cmds, ui);
+            let state = Remote { searching: app.quiet.contains_key(&s.info.common_dir), failed: app.failed.get(&s.info.common_dir) };
+            sync(s, app.busy.as_ref(), app.accounts.as_ref(), &state, cmds, ui);
             // Lo que quede de ancho es para la rama.
             let w = ui.available_width() - 4.0;
             if w > 90.0 {
@@ -76,8 +77,14 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, egui::Stroke::new(1.0, p.line));
 }
 
+/// Cómo va la consulta de fondo del repositorio abierto.
+struct Remote<'a> {
+    searching: bool,
+    failed: Option<&'a super::Failed>,
+}
+
 /// Un solo botón que siempre propone el siguiente paso con el remoto.
-fn sync(s: &Session, busy: Option<&super::Busy>, accounts: Option<&Accounts>, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
+fn sync(s: &Session, busy: Option<&super::Busy>, accounts: Option<&Accounts>, remote: &Remote, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
     if let Some(b) = busy {
         let text = match (b.progress.text.is_empty(), b.progress.fraction) {
             (false, Some(f)) => format!("{} {:.0} %", b.progress.text, f * 100.0),
@@ -129,6 +136,18 @@ fn sync(s: &Session, busy: Option<&super::Busy>, accounts: Option<&Accounts>, cm
         }
     } else if Btn::new("Buscar cambios").icon(Icon::Fetch).show(ui).on_hover_text(ago).clicked() {
         cmds.push(Cmd::Fetch);
+    }
+    if remote.searching {
+        let r = ui.add(egui::Spinner::new().size(13.0).color(pal(ui).dim));
+        widgets::label(&r, egui::Role::Status, "Buscando cambios en el remoto");
+        r.on_hover_text("Buscando cambios en el remoto");
+    } else if let Some(f) = remote.failed {
+        let min = f.at.elapsed().as_secs() / 60;
+        let when = if min == 0 { "ahora".to_owned() } else { format!("hace {min} min") };
+        let tip = format!("No se pudo consultar el remoto ({when}): {}\nClic para reintentar", f.why);
+        if widgets::icon_btn(ui, Icon::Warn, &tip, false).clicked() {
+            cmds.push(Cmd::Fetch);
+        }
     }
 }
 
@@ -198,8 +217,8 @@ pub fn welcome(app: &mut App, ui: &mut Ui) {
     let area = Rect::from_center_size(rect.center(), vec2(w, 250.0f32.min(rect.height() - 60.0)));
     ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
         ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
-            icons::logo(ui.painter(), r, p.accent, p.text);
+            let (r, _) = ui.allocate_exact_size(vec2(60.0, 46.0), Sense::hover());
+            logo::draw(ui.painter(), r, p.text, p.accent);
             ui.add_space(4.0);
             let g = widgets::galley(ui, "Ramal", 30.0, SEMIBOLD, p.text, 300.0);
             let (r, _) = ui.allocate_exact_size(vec2(g.size().x, 44.0), Sense::hover());

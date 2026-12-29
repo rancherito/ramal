@@ -6,7 +6,7 @@ use super::palette::{Scope, tilde};
 use super::session::Session;
 use super::theme::{REGULAR, SEMIBOLD, pal};
 use super::topbar::drag_area;
-use super::{App, Cmd, repolist, widgets};
+use super::{App, Cmd, logo, repolist, widgets};
 use egui::{Rect, Role, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 
 const ROW: f32 = 27.0;
@@ -92,12 +92,12 @@ fn card(app: &mut App, r: Rect, ui: &mut Ui) {
         Stroke::new(1.0, if resp.has_focus() { p.accent } else { p.line }),
         egui::StrokeKind::Inside,
     );
-    let logo = Rect::from_center_size(pos2(r.left() + 19.0, r.center().y), vec2(20.0, 20.0));
-    icons::logo(ui.painter(), logo, p.accent, p.dim);
-    let max = r.width() - 62.0;
-    widgets::text_at(ui, r.left() + 36.0, r.top() + 16.0, &s.name, 13.5, SEMIBOLD, p.text, max);
+    let mark = Rect::from_center_size(pos2(r.left() + 20.0, r.center().y), vec2(25.0, 22.0));
+    logo::draw(ui.painter(), mark, p.text, p.accent);
+    let max = r.width() - 67.0;
+    widgets::text_at(ui, r.left() + 41.0, r.top() + 16.0, &s.name, 13.5, SEMIBOLD, p.text, max);
     let parent = s.info.root.parent().map(tilde).unwrap_or_default();
-    widgets::text_at(ui, r.left() + 36.0, r.top() + 32.0, &parent, 11.0, REGULAR, p.faint, max);
+    widgets::text_at(ui, r.left() + 41.0, r.top() + 32.0, &parent, 11.0, REGULAR, p.faint, max);
     icons::draw(ui.painter(), pos2(r.right() - 15.0, r.center().y), 11.0, Icon::Down, p.faint);
     if resp.on_hover_text("Cambiar de repositorio (⌘T)").clicked() {
         cmds.push(Cmd::Palette(Scope::Repos));

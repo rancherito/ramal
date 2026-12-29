@@ -575,45 +575,61 @@ fn clone(app: &mut App, url: &mut String, dir: &mut String, filter: &mut String,
 
 fn settings(app: &mut App, name: &mut String, email: &mut String, editors: &[&'static str], ui: &mut Ui) -> Flow {
     title(ui, "Ajustes");
-    let head = |ui: &mut Ui, t: &str| {
-        ui.add_space(8.0);
-        let c = pal(ui).text;
-        ui.label(egui::text::LayoutJob::single_section(t.to_owned(), fmt(13.0, SEMIBOLD, c)));
-    };
-    head(ui, "Apariencia");
-    let cur = match app.cfg.theme {
-        Theme::System => 0,
-        Theme::Light => 1,
-        Theme::Dark => 2,
-    };
-    if let Some(i) = widgets::segmented(ui, "tema", cur, &[("Sistema", None), ("Claro", None), ("Oscuro", None)]) {
-        app.cfg.theme = [Theme::System, Theme::Light, Theme::Dark][i];
-        app.cmds.push(Cmd::SaveConfig);
-    }
-    head(ui, "Tus commits");
-    dim(ui, "Se guardan en la configuración global de Git, para todos tus repositorios.");
-    field(ui, "Nombre", "identidad", name, "Tu nombre");
-    field(ui, "Correo", "correo", email, "tu@correo.com");
-    ui.add_space(4.0);
-    if widgets::check(ui, &mut app.cfg.check_secrets, "Avisar si un commit parece incluir credenciales").changed() {
-        app.cmds.push(Cmd::SaveConfig);
-    }
-    if !editors.is_empty() {
-        head(ui, "Editor");
-        let shown = if app.cfg.editor.is_empty() { editors[0] } else { &app.cfg.editor };
-        egui::ComboBox::from_id_salt("editor").selected_text(shown.to_owned()).width(240.0).show_ui(ui, |ui| {
-            for e in editors {
-                if widgets::item(ui, e, true) {
-                    app.cfg.editor = (*e).to_owned();
-                    app.cmds.push(Cmd::SaveConfig);
+    // El título y los botones quedan fijos: en una ventana baja se desplaza el resto.
+    let room = (ui.ctx().content_rect().height() - 170.0).max(160.0);
+    egui::ScrollArea::vertical().max_height(room).auto_shrink([false, true]).show(ui, |ui| {
+        let head = |ui: &mut Ui, t: &str| {
+            ui.add_space(8.0);
+            let c = pal(ui).text;
+            ui.label(egui::text::LayoutJob::single_section(t.to_owned(), fmt(13.0, SEMIBOLD, c)));
+        };
+        head(ui, "Apariencia");
+        let cur = match app.cfg.theme {
+            Theme::System => 0,
+            Theme::Light => 1,
+            Theme::Dark => 2,
+        };
+        if let Some(i) = widgets::segmented(ui, "tema", cur, &[("Sistema", None), ("Claro", None), ("Oscuro", None)]) {
+            app.cfg.theme = [Theme::System, Theme::Light, Theme::Dark][i];
+            app.cmds.push(Cmd::SaveConfig);
+        }
+        let mut splash = app.cfg.splash;
+        if widgets::check(ui, &mut splash, "Animación al abrir").changed() {
+            app.cfg.splash = splash;
+            app.cmds.push(Cmd::SaveConfig);
+        }
+        head(ui, "Al cerrar la ventana");
+        if widgets::check(ui, &mut app.cfg.background, "Seguir trabajando en segundo plano").changed() {
+            app.cmds.push(Cmd::SaveConfig);
+        }
+        if app.cfg.background && cfg!(target_os = "macos") {
+            dim(ui, "Vuelve con un clic en el Dock. Para salir por completo, ⌥⌘Q.");
+        }
+        head(ui, "Tus commits");
+        dim(ui, "Se guardan en la configuración global de Git, para todos tus repositorios.");
+        field(ui, "Nombre", "identidad", name, "Tu nombre");
+        field(ui, "Correo", "correo", email, "tu@correo.com");
+        ui.add_space(4.0);
+        if widgets::check(ui, &mut app.cfg.check_secrets, "Avisar si un commit parece incluir credenciales").changed() {
+            app.cmds.push(Cmd::SaveConfig);
+        }
+        if !editors.is_empty() {
+            head(ui, "Editor");
+            let shown = if app.cfg.editor.is_empty() { editors[0] } else { &app.cfg.editor };
+            egui::ComboBox::from_id_salt("editor").selected_text(shown.to_owned()).width(240.0).show_ui(ui, |ui| {
+                for e in editors {
+                    if widgets::item(ui, e, true) {
+                        app.cfg.editor = (*e).to_owned();
+                        app.cmds.push(Cmd::SaveConfig);
+                    }
                 }
-            }
-        });
-    }
-    head(ui, "Sincronización");
-    if widgets::check(ui, &mut app.cfg.auto_fetch, "Buscar cambios en el remoto cada 10 minutos").changed() {
-        app.cmds.push(Cmd::SaveConfig);
-    }
+            });
+        }
+        head(ui, "Sincronización");
+        if widgets::check(ui, &mut app.cfg.auto_fetch, "Buscar cambios al abrir un repositorio y cada 10 minutos").changed() {
+            app.cmds.push(Cmd::SaveConfig);
+        }
+    });
     let changed = (&*name, &*email) != (&app.identity.0, &app.identity.1);
     let ok = !changed || (!name.trim().is_empty() && email.contains('@'));
     match buttons(ui, if changed { "Guardar" } else { "Listo" }, Kind::Primary, ok) {

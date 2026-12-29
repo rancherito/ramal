@@ -4,6 +4,7 @@ pub mod changes;
 pub mod diffview;
 pub mod history;
 pub mod icons;
+pub mod logo;
 pub mod modals;
 pub mod palette;
 pub mod platform;
@@ -11,6 +12,7 @@ pub mod preview;
 pub mod repolist;
 pub mod session;
 pub mod sidebar;
+pub mod splash;
 pub mod theme;
 pub mod topbar;
 pub mod widgets;
@@ -23,11 +25,13 @@ use crate::git::ops::{self, Push, Side};
 use crate::git::refs::Refs;
 use crate::git::status::{self, FileChange, Pending, RepoInfo};
 use crate::git::{GitError, history as log};
+use crate::desktop;
 use crate::github::{self, Accounts, HostedRepo, LoginCode};
 use crate::markdown;
 use crate::media;
 use crate::repos::{self, Meta, Summary};
 use crate::secrets;
+use crate::sync::{self, Next};
 use crate::watcher::{self, RepoWatcher};
 use egui::{CentralPanel, Frame, Id, Key, KeyboardShortcut, Modifiers, Panel, Ui};
 use modals::Modal;
@@ -35,10 +39,10 @@ use session::{Draft, Session, Tab};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 use theme::pal;
 
-const AUTO_FETCH: Duration = Duration::from_secs(10 * 60);
 
 /// Todo lo que el usuario puede pedir. La interfaz solo encola comandos; se
 /// ejecutan al final del cuadro, con acceso a toda la aplicación.
@@ -104,6 +108,8 @@ pub enum Cmd {
     Pin(PathBuf, bool),
     SideRepos(bool),
     ReloadRepos,
+    /// Clic en el repositorio que ya está abierto.
+    Touch,
     FetchAll,
     CancelFetchAll,
     OpenWith(PathBuf, Tool),
@@ -133,6 +139,31 @@ pub struct FetchAll {
     pub done: usize,
     pub total: usize,
     cancel: Arc<Vec<Cancel>>,
+}
+
+/// Consulta de fondo en curso.
+pub struct Quiet {
+    pub root: PathBuf,
+    cancel: Cancel,
+    done: Arc<AtomicBool>,
+    since: Instant,
+    expired: bool,
+}
+
+/// Último fallo de una consulta de fondo.
+pub struct Failed {
+    pub at: Instant,
+    pub why: String,
+    count: u32,
+}
+
+/// Espera a que terminen las consultas de fondo ya canceladas: dos `fetch` a la
+/// vez en el mismo repositorio chocan.
+fn settle(list: &[Arc<AtomicBool>]) {
+    let start = Instant::now();
+    while list.iter().any(|d| !d.load(Ordering::Acquire)) && start.elapsed() < Duration::from_secs(4) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 pub struct Login {
@@ -174,6 +205,18 @@ pub struct App {
     pub repo_filter: String,
     pub only_pending: bool,
     pub fetch_all: Option<FetchAll>,
+    /// Por carpeta de git: dos worktrees comparten la misma.
+    pub quiet: HashMap<PathBuf, Quiet>,
+    pub failed: HashMap<PathBuf, Failed>,
+    fetched: HashMap<PathBuf, SystemTime>,
+    offline: Option<Instant>,
+    /// Última vuelta por los repositorios que no están a la vista.
+    round: Instant,
+    badge: usize,
+    /// Al cerrar la ventana se oculta en vez de terminar. Lo activa `main`.
+    pub resident: bool,
+    menu: Option<bool>,
+    splash: Option<splash::Splash>,
     /// Hay una instalación de GitHub Desktop de la que importar.
     pub desktop: bool,
     /// `None` mientras se consulta.
@@ -206,6 +249,15 @@ impl App {
             repo_filter: String::new(),
             only_pending: false,
             fetch_all: None,
+            quiet: HashMap::new(),
+            failed: HashMap::new(),
+            fetched: HashMap::new(),
+            offline: None,
+            round: Instant::now(),
+            badge: 0,
+            resident: false,
+            menu: None,
+            splash: None,
             desktop: repos::has_desktop(),
             accounts: None,
             login: None,
@@ -218,6 +270,12 @@ impl App {
             app.open(p);
         }
         app
+    }
+
+    pub fn start_splash(&mut self) {
+        if self.cfg.splash && !desktop::reduce_motion() {
+            self.splash = Some(splash::Splash::default());
+        }
     }
 
     fn warn_damage(&mut self) {
@@ -288,6 +346,7 @@ impl App {
         }
         let mut s = Session::new(id, info);
         s.name = self.cfg.label(&s.info.root);
+        s.last_fetch = self.fetched.get(&s.info.common_dir).copied();
         s.show_tab(tab);
         s.draft = self.drafts.get(&s.info.root).cloned().unwrap_or_default();
         s.watcher = RepoWatcher::new(&s.info, self.eng.reply(id));
@@ -458,6 +517,10 @@ impl App {
                 self.repos.entry(p).or_default().summary = Some(s);
                 return;
             }
+            Event::BackgroundFetch { key, result, summary } => {
+                self.quiet_done(key, result, summary);
+                return;
+            }
             Event::FetchStep => {
                 if let Some(f) = &mut self.fetch_all {
                     f.done += 1;
@@ -622,8 +685,6 @@ impl App {
                     }
                 }
             },
-            // Durante una operación se vería un estado a medias; al terminar se relee todo.
-            Event::BackgroundFetch(true) if self.busy.is_none() => self.refresh(true),
             Event::FilesChanged => s.dirty = true,
             _ => {}
         }
@@ -640,6 +701,13 @@ impl App {
     fn done(&mut self, sid: u64, result: Result<Outcome, GitError>) {
         let busy = self.busy.take();
         let current = self.session.as_ref().is_some_and(|s| s.id == sid);
+        if result.is_ok() && busy.as_ref().is_some_and(|b| b.cancel.is_some()) {
+            // Hubo conexión: lo que falló antes ya no cuenta.
+            self.offline = None;
+            if let Some(s) = self.session.as_ref().filter(|_| current) {
+                self.failed.remove(&s.info.common_dir);
+            }
+        }
         if result.is_ok() {
             // Si algo salió bien después, el error anterior ya no viene al caso.
             self.toasts.retain(|t| t.error.is_none());
@@ -756,10 +824,13 @@ impl App {
             return;
         }
         let id = self.session.as_ref().map_or(0, |s| s.id);
+        let quiet = self.session.as_ref().and_then(|s| self.quiet.get(&s.info.common_dir));
+        let wait: Vec<_> = quiet.map(|q| (q.cancel.cancel(), q.done.clone()).1).into_iter().collect();
         let cancel = Cancel::default();
         self.busy =
             Some(Busy { label: label.into(), progress: Progress::default(), cancel: Some(cancel.clone()), switching: None });
         self.eng.run(LaneId::Ops, id, move |r| {
+            settle(&wait);
             let mut last = Progress::default();
             let result = f(&cancel, &mut |p| {
                 // Git informa cientos de veces por segundo: solo pasan cambios visibles.
@@ -795,7 +866,9 @@ impl App {
         }
         let cancel: Arc<Vec<Cancel>> = Arc::new(paths.iter().map(|_| Cancel::default()).collect());
         self.fetch_all = Some(FetchAll { done: 0, total: paths.len(), cancel: cancel.clone() });
+        let wait: Vec<_> = self.quiet.values().map(|q| (q.cancel.cancel(), q.done.clone()).1).collect();
         self.eng.run(LaneId::Sync, 0, move |r| {
+            settle(&wait);
             let failed = std::sync::Mutex::new(Vec::new());
             repos::for_each(&paths, 6, |i, p| {
                 match repos::fetch(p, &cancel[i]) {
@@ -1003,8 +1076,8 @@ impl App {
                 });
             }
             Cmd::AddRemote(url) => self.op("Agregando remoto", move |i| {
-                crate::git::cmd::write(&i.root, &["remote", "add", "origin", "--", url.trim()])
-                    .map(|_| Outcome::Toast("Remoto agregado. Ya puedes publicar la rama.".into()))
+                ops::set_origin(&i.root, url.trim())
+                    .map(|()| Outcome::Toast("Remoto agregado. Ya puedes publicar la rama.".into()))
             }),
             Cmd::Clone { url, dest } => {
                 self.cfg.clone_dir = dest.parent().map(Into::into);
@@ -1085,6 +1158,14 @@ impl App {
                 self.cfg.save();
             }
             Cmd::ReloadRepos => self.load_repos(),
+            Cmd::Touch => {
+                if let Some(s) = &mut self.session {
+                    s.fresh_for = sync::ON_CLICK;
+                    self.failed.remove(&s.info.common_dir);
+                    self.offline = None;
+                }
+                self.refresh(true);
+            }
             Cmd::FetchAll => self.start_fetch_all(),
             Cmd::CancelFetchAll => {
                 if let Some(f) = &self.fetch_all {
@@ -1134,6 +1215,11 @@ impl App {
         let gained = focused && !self.focused;
         self.focused = focused;
         let idle = self.busy.is_none();
+        if ctx.input(|i| i.viewport().visible()) == Some(false) {
+            // Oculta no relee nada en disco; solo sigue al tanto de los remotos.
+            self.auto_fetch(ctx);
+            return;
+        }
         // Al volver a la ventana, los demás repositorios también pueden haber cambiado.
         if gained && self.repos_at.is_none_or(|t| t.elapsed() > Duration::from_secs(15)) {
             self.load_repos();
@@ -1141,6 +1227,7 @@ impl App {
         let Some(s) = &mut self.session else { return };
         if gained {
             s.dirty = true;
+            s.fresh_for = s.fresh_for.min(sync::ON_FOCUS);
         }
         if s.dirty && idle {
             // Se adapta a lo que cuesta leer este repositorio, y va más lento de fondo.
@@ -1165,32 +1252,192 @@ impl App {
         self.auto_fetch(ctx);
     }
 
+    /// Consulta el remoto sin que lo pidan, si vale la pena (ver `sync`).
     fn auto_fetch(&mut self, ctx: &egui::Context) {
-        let (on, focused, idle) = (self.cfg.auto_fetch, self.focused, self.busy.is_none());
+        for q in self.quiet.values_mut().filter(|q| !q.expired) {
+            match sync::PATIENCE.checked_sub(q.since.elapsed()) {
+                Some(left) => ctx.request_repaint_after(left),
+                None => {
+                    q.expired = true;
+                    q.cancel.cancel();
+                }
+            }
+        }
+        if !self.cfg.auto_fetch || self.busy.is_some() || self.fetch_all.is_some() {
+            return;
+        }
+        self.fetch_others(ctx);
         let Some(s) = &mut self.session else { return };
-        if !on || !focused || !idle || !s.loaded || s.status.pending.is_some() || !s.status.published() {
-            return;
-        }
-        let disk = s.last_fetch.and_then(|t| t.elapsed().ok()).unwrap_or(AUTO_FETCH);
-        let age = s.last_auto_fetch.map_or(disk, |t| t.elapsed().min(disk));
-        if age < AUTO_FETCH {
-            ctx.request_repaint_after(AUTO_FETCH - age);
-            return;
-        }
-        let Some(r) = s.refs.remote_for(s.status.upstream.as_deref()).map(|r| r.name.clone()) else { return };
-        s.last_auto_fetch = Some(Instant::now());
-        let root = s.info.root.clone();
-        // Silencioso: si no hay red, el usuario no tiene por qué enterarse.
-        self.eng.run(LaneId::Background, s.id, move |rep| {
-            let ok = ops::fetch(&root, &r, &Cancel::default(), |_| {}).is_ok();
-            rep.send(Event::BackgroundFetch(ok));
+        let key = s.info.common_dir.clone();
+        let free = self.quiet.len() < sync::SLOTS && !self.quiet.contains_key(&key);
+        let ready = s.loaded && s.status.pending.is_none() && !s.refs.remotes.is_empty();
+        let next = sync::decide(&sync::Facts {
+            allowed: free && ready,
+            here: s.opened_at.elapsed(),
+            // Una fecha futura (reloj cambiado) cuenta como desconocida.
+            age: s.last_fetch.and_then(|t| t.elapsed().ok()),
+            fresh_for: s.fresh_for,
+            failed: self.failed.get(&key).map(|f| (f.at.elapsed(), f.count)),
+            offline: self.offline.map(|t| t.elapsed()),
         });
+        match next {
+            Next::No => {}
+            Next::Wait(d) => ctx.request_repaint_after(d),
+            Next::Fresh(d) => {
+                s.fresh_for = sync::PERIOD;
+                ctx.request_repaint_after(d);
+            }
+            Next::Fetch => {
+                let remote = s.refs.remote_for(s.status.upstream.as_deref()).map(|r| r.name.clone());
+                let root = s.info.root.clone();
+                self.start_quiet(root, key, remote);
+            }
+        }
+    }
+
+    /// Mantiene al día los recientes y fijados, de a poco.
+    fn fetch_others(&mut self, ctx: &egui::Context) {
+        if let Some(left) = sync::ROUND.checked_sub(self.round.elapsed()) {
+            ctx.request_repaint_after(left);
+            return;
+        }
+        self.round = Instant::now();
+        ctx.request_repaint_after(sync::ROUND);
+        let here = self.session.as_ref().map(|s| s.info.common_dir.clone());
+        let pinned = self.cfg.repos.iter().filter(|r| r.pinned).map(|r| r.path.clone());
+        let list: Vec<PathBuf> = pinned.chain(self.cfg.recent.iter().cloned()).collect();
+        for root in list {
+            let Some(key) = repos::git_dir(&root).filter(|k| Some(k) != here.as_ref()) else { continue };
+            let free = self.quiet.len() < sync::SLOTS && !self.quiet.contains_key(&key);
+            let next = sync::decide(&sync::Facts {
+                allowed: free,
+                here: sync::PERIOD,
+                age: repos::fetched_at(&key).and_then(|t| t.elapsed().ok()),
+                fresh_for: sync::OTHERS,
+                failed: self.failed.get(&key).map(|f| (f.at.elapsed(), f.count)),
+                offline: self.offline.map(|t| t.elapsed()),
+            });
+            if next == Next::Fetch {
+                self.start_quiet(root, key, None);
+            }
+        }
+    }
+
+    fn start_quiet(&mut self, root: PathBuf, key: PathBuf, remote: Option<String>) {
+        let (cancel, done) = (Cancel::default(), Arc::new(AtomicBool::new(false)));
+        let q = Quiet { root: root.clone(), cancel: cancel.clone(), done: done.clone(), since: Instant::now(), expired: false };
+        self.quiet.insert(key.clone(), q);
+        let r = self.eng.reply(0);
+        // Hilo propio: un remoto lento no hace esperar a los demás.
+        std::thread::spawn(move || {
+            let result = match remote.or_else(|| repos::remote_name(&root)) {
+                Some(remote) => ops::fetch_quiet(&root, &remote, &cancel),
+                None => Err(GitError::new("Sin remoto")),
+            };
+            done.store(true, Ordering::Release);
+            let summary = result.is_ok().then(|| repos::summary(&root));
+            r.send(Event::BackgroundFetch { key, result, summary });
+        });
+    }
+
+    /// Cuántos repositorios tienen commits por traer, sobre el ícono del Dock.
+    fn update_badge(&mut self) {
+        let n = self.repos.values().filter(|k| k.summary.as_ref().is_some_and(|s| s.behind > 0)).count();
+        if self.resident && n != self.badge {
+            self.badge = n;
+            desktop::badge(n);
+        }
+    }
+
+    /// Se aparta sin cerrarse.
+    fn hide(&mut self, ctx: &egui::Context) {
+        if let Some(s) = &mut self.session {
+            s.changes.pane.hush();
+            s.history.pane.hush();
+        }
+        self.cfg.save();
+        if desktop::CAN_HIDE {
+            desktop::hide();
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+    }
+
+    /// Todo lo que no es pintar. También corre con la ventana oculta.
+    pub fn work(&mut self, ctx: &egui::Context) {
+        let stay = self.resident && self.cfg.background;
+        if self.resident && self.menu != Some(stay) {
+            self.menu = Some(stay);
+            desktop::menu(stay);
+        }
+        if stay && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hide(ctx);
+        }
+        self.sync_config(ctx);
+        self.pump();
+        self.tick(ctx);
+        self.update_badge();
+        self.drain(ctx);
+    }
+
+    /// Un comando puede encolar otro: se vacía hasta que no quede ninguno.
+    fn drain(&mut self, ctx: &egui::Context) {
+        while !self.cmds.is_empty() {
+            for c in std::mem::take(&mut self.cmds) {
+                self.run(ctx, c);
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    fn quiet_done(&mut self, key: PathBuf, result: Result<(), GitError>, summary: Option<Summary>) {
+        let Some(q) = self.quiet.remove(&key) else { return };
+        let current = self.session.as_ref().is_some_and(|s| s.info.common_dir == key);
+        if let Err(e) = result {
+            // Se apartó para dejar paso a una operación del usuario: no es un fallo.
+            if e.cancelled && !q.expired {
+                return;
+            }
+            let why = if q.expired { "El remoto tardó demasiado en responder".to_owned() } else { e.to_string() };
+            if q.expired || sync::is_network(&e.detail) {
+                self.offline = Some(Instant::now());
+            }
+            let count = self.failed.get(&key).map_or(0, |f| f.count) + 1;
+            self.failed.insert(key, Failed { at: Instant::now(), why, count });
+            return;
+        }
+        self.failed.remove(&key);
+        self.offline = None;
+        self.fetched.insert(key, SystemTime::now());
+        let Some(new) = summary else { return };
+        let old = self.repos.entry(q.root).or_default().summary.replace(new.clone()).unwrap_or_default();
+        let Some(s) = self.session.as_mut().filter(|_| current) else { return };
+        s.last_fetch = Some(SystemTime::now());
+        s.fresh_for = sync::PERIOD;
+        // Sin novedades no hay nada que releer. Las ramas remotas nuevas las avisa el vigilante.
+        if (new.ahead, new.behind) == (s.status.ahead, s.status.behind) {
+            return;
+        }
+        if self.busy.is_none() {
+            self.refresh(true);
+        }
+        if new.behind > old.behind {
+            self.toast(match new.behind {
+                1 => "Hay 1 commit nuevo. Revísalo en «Por traer».".to_owned(),
+                n => format!("Hay {n} commits por traer. Revísalos en «Por traer»."),
+            });
+        }
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
         const C: Modifiers = Modifiers::COMMAND;
         const CS: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
         let hit = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(m, k)));
+        if self.resident && self.cfg.background && (hit(C, Key::W) || hit(C, Key::Q)) {
+            self.hide(ctx);
+            return;
+        }
         let open = self.session.is_some();
         let blocked = self.modal.is_some() || self.palette.is_some();
         if hit(C, Key::K) {
@@ -1268,6 +1515,11 @@ impl App {
     }
 
     fn draw_toasts(&mut self, ctx: &egui::Context) {
+        if self.splash.is_some() {
+            // Esperan a que se vaya la bienvenida, con su tiempo completo.
+            self.toasts.iter_mut().for_each(|t| t.born = Instant::now());
+            return;
+        }
         let life = |t: &Toast| Duration::from_secs(if t.error.is_some() { 20 } else { 3 });
         self.toasts.retain(|t| t.born.elapsed() < life(t));
         if self.toasts.is_empty() {
@@ -1313,11 +1565,13 @@ impl App {
     }
 
     /// Refleja lo que se cambió desde la línea de comandos.
-    fn sync_config(&mut self) {
+    fn sync_config(&mut self, ctx: &egui::Context) {
         let before = self.cfg.current.clone();
         if !self.cfg.sync() {
             return;
         }
+        apply_theme(ctx, self.cfg.theme);
+        self.opts.ignore_space = self.cfg.ignore_space;
         if let Some(s) = &mut self.session {
             s.name = self.cfg.label(&s.info.root);
         }
@@ -1329,21 +1583,17 @@ impl App {
 
     pub fn frame(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        self.sync_config();
-        self.pump();
-        self.tick(&ctx);
         self.shortcuts(&ctx);
         for f in ctx.input(|i| i.raw.dropped_files.clone()) {
             self.open(f.path().to_owned());
         }
         self.draw(ui);
-        // Un comando puede encolar otro: se vacía hasta que no quede ninguno.
-        while !self.cmds.is_empty() {
-            for c in std::mem::take(&mut self.cmds) {
-                self.run(&ctx, c);
-            }
-            ctx.request_repaint();
+        if let Some(sp) = &mut self.splash
+            && !sp.show(&ctx)
+        {
+            self.splash = None;
         }
+        self.drain(&ctx);
     }
 }
 
@@ -1423,6 +1673,10 @@ fn apply_theme(ctx: &egui::Context, t: Theme) {
 }
 
 impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.work(ctx);
+    }
+
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         self.frame(ui);
         if let Some(r) = ui.ctx().input(|i| i.viewport().inner_rect) {

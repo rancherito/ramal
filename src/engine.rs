@@ -79,7 +79,8 @@ pub enum Event {
     Diff { key: DiffKey, result: Result<Diff>, sizes: (Option<u64>, Option<u64>), media: Loaded },
     Progress(Progress),
     Done { result: Result<Outcome> },
-    BackgroundFetch(bool),
+    /// Terminó una consulta de fondo; `key` es la carpeta de git.
+    BackgroundFetch { key: PathBuf, result: Result<()>, summary: Option<Summary> },
     FilesChanged,
     Hosted(Result<Vec<HostedRepo>>),
     Identity(String, String),
