@@ -34,6 +34,8 @@ Consultar
   diff     [-r REPO] [ARCHIVO...]      texto en formato patch
   log      [-r REPO] [-n 20] [--search TEXTO]
   branches [-r REPO]
+  incoming [-r REPO]                   lo que hay por traer, sin integrarlo
+  diff --incoming [-r REPO] [ARCHIVO...]
 
 Modificar
   commit   [-r REPO] -m MENSAJE (--all | ARCHIVO...)
@@ -52,8 +54,8 @@ App
 índice. No hay forma de forzar un envío ni de borrar ramas desde aquí.
 ";
 
-const COMMANDS: [&str; 19] = [
-    "repos", "add", "alias", "forget", "import", "status", "diff", "log", "branches", "commit", "switch", "fetch",
+const COMMANDS: [&str; 20] = [
+    "repos", "add", "alias", "forget", "import", "status", "diff", "log", "branches", "incoming", "commit", "switch", "fetch",
     "pull", "push", "stash", "unstash", "discard", "open", "help",
 ];
 
@@ -90,6 +92,7 @@ struct Args {
     all: bool,
     pending: bool,
     create: bool,
+    incoming: bool,
     rest: Vec<String>,
 }
 
@@ -98,12 +101,13 @@ fn parse(cmd: &str, args: &[String]) -> Res<Args> {
     let allowed: &[&str] = match cmd {
         "repos" => &["--pending", "--filter"],
         "add" => &["--alias"],
+        "diff" => &["-r", "--incoming"],
         "log" => &["-r", "-n", "--search"],
         "commit" => &["-r", "-m", "--all"],
         "switch" => &["-r", "--create"],
         "fetch" => &["-r", "--all"],
         "stash" => &["-r", "-m"],
-        "status" | "diff" | "branches" | "pull" | "push" | "unstash" | "discard" => &["-r"],
+        "status" | "incoming" | "branches" | "pull" | "push" | "unstash" | "discard" => &["-r"],
         _ => &[],
     };
     let mut a = Args::default();
@@ -129,6 +133,7 @@ fn parse(cmd: &str, args: &[String]) -> Res<Args> {
             "--all" => a.all = true,
             "--pending" => a.pending = true,
             "--create" => a.create = true,
+            "--incoming" => a.incoming = true,
             _ => {
                 let Some(v) = it.next().cloned() else { return usage(format!("falta el valor de {x}")) };
                 match flag {
@@ -296,6 +301,42 @@ fn run(cmd: &str, a: &Args) -> Res<Value> {
     let quiet = |_| {};
     match cmd {
         "status" => {}
+        "incoming" => {
+            let commits: Vec<Value> = history::incoming(root)?
+                .commits
+                .iter()
+                .map(|c| json!({"sha": &*c.sha, "author": &*c.author, "date": &*c.date, "subject": &*c.subject}))
+                .collect();
+            if commits.is_empty() {
+                return Ok(json!({"behind": 0, "commits": [], "files": []}));
+            }
+            let clash = history::incoming_conflicts(root).ok();
+            let files: Vec<Value> = history::incoming_detail(root)?
+                .files
+                .iter()
+                .map(|f| {
+                    json!({"path": f.path, "from": f.orig, "state": kind(f.kind), "added": f.added, "deleted": f.deleted,
+                           "conflict": clash.as_ref().map(|c| c.contains(&f.path)),
+                           "locally_modified": st.files.iter().any(|l| l.path == f.path)})
+                })
+                .collect();
+            return Ok(json!({"behind": st.behind, "commits": commits, "files": files}));
+        }
+        "diff" if a.incoming => {
+            if history::incoming(root)?.commits.is_empty() {
+                return Ok(Value::String(String::new()));
+            }
+            let d = history::incoming_detail(root)?;
+            if let Some(n) = a.rest.iter().find(|n| !d.files.iter().any(|f| f.path == **n)) {
+                return fail(format!("{n} no cambia en lo que está por traer"));
+            }
+            let mut out = String::new();
+            for f in d.files.iter().filter(|f| a.rest.is_empty() || a.rest.contains(&f.path)) {
+                let o = Options::default();
+                out.push_str(&patch(&diff::commit(root, d.parent.as_deref(), &d.rev, &f.path, f.orig.as_deref(), o)?));
+            }
+            return Ok(Value::String(out));
+        }
         "diff" => {
             let files = if a.rest.is_empty() { st.files.clone() } else { pick(&st, &r, &a.rest)? };
             let mut out = String::new();

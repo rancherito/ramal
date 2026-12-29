@@ -38,9 +38,13 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             cmds.push(Cmd::ToggleSidebar);
         }
         let n = s.status.files.len();
-        let tab = usize::from(s.tab == Tab::History);
-        if let Some(i) = widgets::segmented(ui, "pestañas", tab, &[("Cambios", Some(n)), ("Historial", None)]) {
-            cmds.push(Cmd::Tab(if i == 0 { Tab::Changes } else { Tab::History }));
+        const TABS: [Tab; 3] = [Tab::Changes, Tab::History, Tab::Incoming];
+        let items = [("Cambios", Some(n)), ("Historial", None), ("Por traer", Some(s.status.behind as usize))];
+        let tab = TABS.iter().position(|t| *t == s.tab).unwrap_or(0);
+        // «Por traer» aparece solo cuando hay algo que revisar.
+        let shown = if s.status.behind > 0 || s.tab == Tab::Incoming { 3 } else { 2 };
+        if let Some(i) = widgets::segmented(ui, "pestañas", tab, &items[..shown]) {
+            cmds.push(Cmd::Tab(TABS[i]));
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let more = widgets::icon_btn(ui, Icon::More, "Más acciones", false);

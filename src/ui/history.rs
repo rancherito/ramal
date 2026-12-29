@@ -7,7 +7,7 @@ use super::session::Session;
 use super::theme::{REGULAR, SEMIBOLD, pal};
 use super::widgets;
 use super::{App, Cmd};
-use crate::git::history::{Commit, Edge, Label};
+use crate::git::history::{ALL, Commit, CommitFile, Edge, Label};
 use egui::{CentralPanel, Frame, Id, Key, Margin, Panel, Rect, Role, Sense, Stroke, Ui, pos2, vec2};
 use std::time::Instant;
 
@@ -34,7 +34,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         let commit = s.history.commits.iter().find(|c| *c.sha == *d.sha);
         Frame::new().inner_margin(Margin { left: 14, right: 14, top: 12, bottom: 10 }).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
-            let (title, rest) = d.message.split_once('\n').unwrap_or((&d.message, ""));
+            let joint = d.sha == ALL;
+            let message = if joint { "Todos los cambios juntos" } else { &d.message };
+            let (title, rest) = message.split_once('\n').unwrap_or((message, ""));
             let mut job = egui::text::LayoutJob::single_section(title.to_owned(), super::theme::fmt(16.0, SEMIBOLD, p.text));
             job.wrap.max_width = ui.available_width();
             ui.label(job);
@@ -42,6 +44,12 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 egui::ScrollArea::vertical().id_salt(("mensaje", &d.sha)).max_height(96.0).auto_shrink([false, true]).show(ui, |ui| {
                     ui.add(egui::Label::new(egui::RichText::new(rest.trim()).color(p.dim)).selectable(true).wrap());
                 });
+            }
+            if joint {
+                let n = s.history.commits.len() - 1;
+                let t = if n == 1 { "1 commit".to_owned() } else { format!("{n} commits") };
+                ui.label(egui::RichText::new(format!("{t}, {} archivos", d.files.len())).color(p.dim));
+                return;
             }
             ui.horizontal(|ui| {
                 if let Some(c) = commit {
@@ -94,6 +102,14 @@ fn files(s: &mut Session, d: &crate::git::history::Detail, cmds: &mut Vec<Cmd>, 
             let y = rect.center().y;
             ui.painter().text(pos2(r.left() + 12.0, y), egui::Align2::CENTER_CENTER, letter, egui::FontId::proportional(11.5), color);
             let mut right = r.right() - 8.0;
+            let mut warn = None;
+            if s.history.incoming {
+                if s.history.conflicts.as_ref().is_some_and(|c| c.contains(&f.path)) {
+                    warn = Some(("chocará", p.del));
+                } else if touched(s, f) {
+                    warn = Some(("la tienes modificada", p.accent_text));
+                }
+            }
             for (n, sign, c) in [(f.deleted, "−", p.del), (f.added, "+", p.add)] {
                 if let Some(n) = n.filter(|n| *n > 0) {
                     let g = widgets::galley(ui, &format!("{sign}{n}"), 11.5, REGULAR, c, 70.0);
@@ -105,12 +121,16 @@ fn files(s: &mut Session, d: &crate::git::history::Detail, cmds: &mut Vec<Cmd>, 
             let (dir, name) = f.path.rsplit_once('/').unwrap_or(("", &f.path));
             let x = r.left() + 26.0;
             let end = widgets::text_at(ui, x, y, name, 13.0, 460.0, p.text, right - x);
+            let end = match warn {
+                Some((t, c)) => widgets::chip(ui, end + 8.0, y, t, c, right - end - 14.0) - 5.0,
+                None => end,
+            };
             widgets::text_at(ui, end + 7.0, y, dir, 11.5, REGULAR, p.faint, right - end - 14.0);
             if resp.clicked() {
                 cmds.push(Cmd::SelectCommitFile(f.path.clone()));
             }
             resp.context_menu(|ui| {
-                if widgets::item(ui, "Abrir en el editor", true) {
+                if !s.history.incoming && widgets::item(ui, "Abrir en el editor", true) {
                     cmds.push(Cmd::OpenEditor(Some(f.path.clone())));
                 }
                 if widgets::item(ui, "Copiar ruta", true) {
@@ -121,22 +141,67 @@ fn files(s: &mut Session, d: &crate::git::history::Detail, cmds: &mut Vec<Cmd>, 
     });
 }
 
+/// El usuario tiene sin commit un archivo que también cambia en el remoto.
+fn touched(s: &Session, f: &CommitFile) -> bool {
+    s.status.files.iter().any(|l| l.path == f.path || f.orig.as_ref() == Some(&l.path))
+}
+
+/// Deja claro que es una vista previa, y qué pasaría al integrarla.
+fn notice(s: &Session, ui: &mut Ui) {
+    let p = pal(ui);
+    Frame::new().inner_margin(Margin { left: 14, right: 14, top: 10, bottom: 8 }).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        let mut say = |t: String, c| ui.add(egui::Label::new(egui::RichText::new(t).size(12.0).color(c)).wrap());
+        say("Vista previa: nada de esto está todavía en tu código.".into(), p.dim);
+        match &s.history.conflicts {
+            Some(c) if c.is_empty() => {}
+            Some(c) if c.len() == 1 => _ = say("1 archivo chocará con tus commits al traer.".into(), p.del),
+            Some(c) => _ = say(format!("{} archivos chocarán con tus commits al traer.", c.len()), p.del),
+            None => _ = say("No se pudo comprobar si habrá conflictos.".into(), p.accent_text),
+        }
+        let n = s.history.arriving.iter().filter(|f| touched(s, f)).count();
+        if n > 0 {
+            let t = if n == 1 { "1 archivo que llega".into() } else { format!("{n} archivos que llegan") };
+            say(format!("Tienes cambios sin commit en {t}. Haz commit o stash antes de traer."), p.accent_text);
+        }
+    });
+}
+
 fn list(s: &mut Session, busy: bool, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
+    let incoming = s.history.incoming;
+    if incoming && !s.history.commits.is_empty() {
+        notice(s, ui);
+    }
+    if !incoming {
+        search_box(s, ui);
+    }
+    let h = &s.history;
+    if h.commits.is_empty() {
+        let r = ui.available_rect_before_wrap();
+        if h.loaded && !h.loading {
+            let (t, b) = match (incoming, h.applied.is_empty()) {
+                (true, _) => ("Nada por traer", "Pulsa «Buscar cambios» para consultar el remoto."),
+                (_, true) => ("Aún no hay commits", ""),
+                _ => ("Ningún commit coincide", ""),
+            };
+            widgets::empty(ui, r, t, b);
+        }
+        return;
+    }
+    commits(s, busy, cmds, ui);
+}
+
+fn search_box(s: &mut Session, ui: &mut Ui) {
     Frame::new().inner_margin(Margin { left: 10, right: 10, top: 10, bottom: 6 }).show(ui, |ui| {
         let r = widgets::search(ui, Id::unique("buscar commits"), &mut s.history.query, "Buscar por mensaje, autor o SHA");
         if r.changed() {
             s.history.typed_at = Some(Instant::now());
         }
     });
+}
+
+fn commits(s: &mut Session, busy: bool, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
     let h = &s.history;
-    if h.commits.is_empty() {
-        let r = ui.available_rect_before_wrap();
-        if h.loaded && !h.loading {
-            let t = if h.applied.is_empty() { "Aún no hay commits" } else { "Ningún commit coincide" };
-            widgets::empty(ui, r, t, "");
-        }
-        return;
-    }
     let current = h.selected.as_ref().and_then(|x| h.commits.iter().position(|c| *c.sha == **x));
     let free = ui.ctx().memory(|m| m.focused().is_none() && m.top_modal_layer().is_none());
     if free && let Some(c) = current {
@@ -147,7 +212,7 @@ fn list(s: &mut Session, busy: bool, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
         }
     }
     ui.spacing_mut().item_spacing.y = 0.0;
-    let salt = ("historial", s.id);
+    let salt = ("historial", s.id, s.history.incoming);
     let mut area = egui::ScrollArea::vertical().id_salt(salt).auto_shrink(false);
     if std::mem::take(&mut s.history.reveal) && let Some(row) = current {
         let off = s.history.scroll;
@@ -195,8 +260,18 @@ fn row(s: &Session, i: usize, graph: f32, busy: bool, cmds: &mut Vec<Cmd>, ui: &
         let r = rect.shrink2(vec2(6.0, 1.0));
         ui.painter().rect_filled(r, 7.0, if on { p.select } else { p.hover });
     }
+    if *c.sha == *ALL {
+        let y = rect.center().y;
+        icons::draw(ui.painter(), pos2(rect.left() + 18.0, y), 13.0, Icon::Pull, p.accent_text);
+        widgets::text_at(ui, rect.left() + 34.0, y, &c.subject, 13.0, SEMIBOLD, p.text, rect.width() - 50.0);
+        if resp.clicked() {
+            cmds.push(Cmd::SelectCommit(ALL.into()));
+        }
+        return;
+    }
+    let incoming = s.history.incoming;
     if s.history.applied.is_empty() {
-        draw_graph(ui, rect, c, i == 0);
+        draw_graph(ui, rect, c, i == usize::from(incoming));
     }
     let x = rect.left() + 8.0 + graph;
     let right = rect.right() - 14.0;
@@ -246,6 +321,9 @@ fn row(s: &Session, i: usize, graph: f32, busy: bool, cmds: &mut Vec<Cmd>, ui: &
         }
         if widgets::item(ui, "Aplicar en la rama actual", ok) {
             cmds.push(Cmd::CherryPick(sha(), merge));
+        }
+        if incoming {
+            return;
         }
         widgets::separator(ui);
         if i == 0 && s.history.applied.is_empty() && widgets::item(ui, "Deshacer este commit", s.can_undo() && !busy) {

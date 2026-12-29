@@ -407,6 +407,38 @@ fn remote_round_trip() {
 }
 
 #[test]
+fn incoming_is_only_a_preview() {
+    let a = T::with(&[("choca", "1\n"), ("libre", "1\n")]);
+    let bare = a.dir.path().canonicalize().unwrap().join("r.git");
+    a.git(&["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()]);
+    assert!(history::incoming(a.root()).unwrap().commits.is_empty(), "sin remoto");
+    a.git(&["remote", "add", "origin", bare.to_str().unwrap()]);
+    a.git(&["push", "-q", "-u", "origin", "main"]);
+    a.put("choca", "remoto\n");
+    a.commit_all("uno");
+    a.put("libre", "2\n");
+    a.put("nuevo ñ", "n\n");
+    a.commit_all("dos");
+    a.git(&["push", "-q"]);
+    a.git(&["reset", "-q", "--hard", "HEAD~2"]);
+    assert!(history::incoming_conflicts(a.root()).unwrap().is_empty());
+    a.put("choca", "local\n");
+    a.commit_all("local");
+    let before = a.status();
+
+    let p = history::incoming(a.root()).unwrap();
+    assert_eq!(p.commits.iter().map(|c| &*c.subject).collect::<Vec<_>>(), ["dos", "uno"]);
+    let d = history::incoming_detail(a.root()).unwrap();
+    // Lo mío no figura como si el remoto lo deshiciera.
+    assert_eq!(d.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["choca", "libre", "nuevo ñ"]);
+    let x = diff::commit(a.root(), d.parent.as_deref(), &d.rev, "choca", None, Options::default()).unwrap();
+    assert_eq!((x.text(1), x.text(2)), ("1", "remoto"));
+    assert_eq!(history::incoming_conflicts(a.root()).unwrap(), ["choca"]);
+    assert_eq!(a.status(), before, "nada cambió");
+    assert_eq!(a.get("libre"), "1\n");
+}
+
+#[test]
 fn cancelled_operation_reports_it() {
     let t = T::with(&[("f", "1\n")]);
     let c = Cancel::default();

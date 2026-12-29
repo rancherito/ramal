@@ -42,6 +42,12 @@ ramal commit -r "web - docs" -m "docs: corrige enlace" DEMOS.md
 ramal push -r "web - docs"
 ```
 
+## Ver antes de integrar
+
+Cuando el remoto tiene commits nuevos aparece la pestaña «Por traer» (⌘3): cada
+commit, o todos juntos, con su diff. Avisa qué archivos chocarán con tus commits
+y cuáles tienes modificados. Nada cambia en la rama hasta pulsar «Traer».
+
 ## Cuenta
 
 Usa la sesión de GitHub CLI (`gh`), o la inicia desde la app con un código en

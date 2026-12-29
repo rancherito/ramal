@@ -216,6 +216,8 @@ pub struct CommitFile {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Detail {
     pub sha: String,
+    /// Lo que se compara con `parent`: el propio commit, salvo en el resumen de lo que llega.
+    pub rev: String,
     pub parent: Option<String>,
     pub message: String,
     pub when: String,
@@ -228,15 +230,49 @@ pub fn detail(root: &Path, sha: &str) -> Result<Detail> {
     let mut f = head.splitn(3, '\0');
     let (parents, when, message) = (f.next().unwrap_or(""), f.next().unwrap_or(""), f.next().unwrap_or(""));
     let parent = parents.split(' ').next().filter(|p| !p.is_empty()).map(str::to_owned);
-    let opts = ["-r", "-z", "-M", "--raw", "--numstat", "--no-ext-diff"];
-    let mut args = vec!["diff-tree"];
-    args.extend(opts);
-    match &parent {
-        Some(p) => args.extend([p.as_str(), sha]),
-        None => args.extend(["--root", "--no-commit-id", sha]),
+    let files = changed(root, parent.as_deref(), sha)?;
+    Ok(Detail { sha: sha.into(), rev: sha.into(), parent, message: message.trim().into(), when: when.into(), files })
+}
+
+fn changed(root: &Path, parent: Option<&str>, rev: &str) -> Result<Vec<CommitFile>> {
+    let mut args = vec!["diff-tree", "-r", "-z", "-M", "--raw", "--numstat", "--no-ext-diff"];
+    match parent {
+        Some(p) => args.extend([p, rev]),
+        None => args.extend(["--root", "--no-commit-id", rev]),
     }
-    let out = cmd::read(root, &args)?;
-    Ok(Detail { sha: sha.into(), parent, message: message.trim().into(), when: when.into(), files: parse_files(&out) })
+    Ok(parse_files(&cmd::read(root, &args)?))
+}
+
+/// Identifica el resumen de todo lo que llega, que no es un commit real.
+pub const ALL: &str = "*";
+const UPSTREAM: &str = "@{upstream}";
+
+/// Commits del remoto que aún no están en la rama. Se leen de lo ya descargado
+/// por `fetch`: ni la rama ni los archivos cambian.
+pub fn incoming(root: &Path) -> Result<Page> {
+    if cmd::read(root, &["rev-parse", "--verify", "-q", UPSTREAM]).is_err() {
+        return Ok(Page { commits: Vec::new(), graph: Graph::default(), complete: true });
+    }
+    page(root, "HEAD..@{upstream}", 0, Graph::default())
+}
+
+/// Todo lo que llega, junto: lo que cambió el remoto desde que se separaron.
+pub fn incoming_detail(root: &Path) -> Result<Detail> {
+    let rev = cmd::read_text(root, &["rev-parse", "--verify", UPSTREAM])?;
+    let base = cmd::read_text(root, &["merge-base", "HEAD", &rev]).or_else(|_| cmd::read_text(root, &["rev-parse", "HEAD"]))?;
+    let files = changed(root, Some(&base), &rev)?;
+    Ok(Detail { sha: ALL.into(), rev, parent: Some(base), message: String::new(), when: String::new(), files })
+}
+
+/// Archivos que chocarían al integrar. Ensaya la fusión en memoria, sin tocar
+/// la rama. Falla con un git anterior a 2.38.
+pub fn incoming_conflicts(root: &Path) -> Result<Vec<String>> {
+    let args = ["merge-tree", "--write-tree", "-z", "--name-only", "--no-messages", "HEAD", UPSTREAM];
+    let (out, _) = cmd::read_capped(root, &args, 4 << 20)?;
+    let text = String::from_utf8_lossy(&out);
+    let mut v: Vec<String> = text.split('\0').skip(1).filter(|f| !f.is_empty()).map(str::to_owned).collect();
+    v.dedup();
+    Ok(v)
 }
 
 /// Salida combinada de `--raw --numstat -z`: primero los `:`, luego los conteos.

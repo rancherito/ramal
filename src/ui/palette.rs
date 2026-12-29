@@ -75,6 +75,7 @@ impl State {
             if app.session.is_some() {
                 add(Icon::Unified, "Ver cambios".into(), "⌘1".into(), Cmd::Tab(Tab::Changes));
                 add(Icon::Unified, "Ver historial".into(), "⌘2".into(), Cmd::Tab(Tab::History));
+                add(Icon::Pull, "Ver lo que está por traer".into(), "⌘3".into(), Cmd::Tab(Tab::Incoming));
                 add(Icon::Fetch, "Buscar cambios".into(), String::new(), Cmd::Fetch);
                 add(Icon::Pull, "Traer".into(), "⇧⌘L".into(), Cmd::Pull);
                 add(Icon::Push, "Enviar".into(), "⇧⌘P".into(), Cmd::Push { force: false });

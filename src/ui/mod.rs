@@ -264,7 +264,7 @@ impl App {
         }
         let mut s = Session::new(id, info);
         s.name = self.cfg.label(&s.info.root);
-        s.tab = tab;
+        s.show_tab(tab);
         s.draft = self.drafts.get(&s.info.root).cloned().unwrap_or_default();
         s.watcher = RepoWatcher::new(&s.info, self.eng.reply(id));
         let root = s.info.root.clone();
@@ -309,11 +309,11 @@ impl App {
                     r.send(Event::Diff { key: DiffKey::Worktree { path: f.path }, result, sizes });
                 });
             }
-            Tab::History => {
+            Tab::History | Tab::Incoming => {
                 let (Some(d), Some(path)) = (s.history.detail.clone(), s.history.file.clone()) else { return };
                 self.eng.run(LaneId::Diff, s.id, move |r| {
                     let orig = d.files.iter().find(|f| f.path == path).and_then(|f| f.orig.as_deref());
-                    let result = diff::commit(&root, d.parent.as_deref(), &d.sha, &path, orig, opts);
+                    let result = diff::commit(&root, d.parent.as_deref(), &d.rev, &path, orig, opts);
                     r.send(Event::Diff { key: DiffKey::Commit { sha: d.sha.clone(), path }, result, sizes: (None, None) });
                 });
             }
@@ -323,11 +323,22 @@ impl App {
     fn load_log(&mut self, more: bool) {
         let Some(s) = &mut self.session else { return };
         if s.status.head.is_none() {
-            s.history = Default::default();
-            s.history.loaded = true;
+            s.history = session::History { incoming: s.history.incoming, loaded: true, ..Default::default() };
             return;
         }
         let h = &mut s.history;
+        if h.incoming {
+            (h.loading, h.stale) = (true, false);
+            let root = s.info.root.clone();
+            self.eng.run(LaneId::Log, s.id, move |r| {
+                let result = log::incoming(&root);
+                let any = result.as_ref().is_ok_and(|p| !p.commits.is_empty());
+                let conflicts = if any { log::incoming_conflicts(&root).ok() } else { Some(Vec::new()) };
+                let files = if any { log::incoming_detail(&root).map(|d| d.files).unwrap_or_default() } else { Vec::new() };
+                r.send(Event::Incoming { result, files, conflicts });
+            });
+            return;
+        }
         if more && (h.complete || h.loading) {
             return;
         }
@@ -348,7 +359,9 @@ impl App {
     fn load_detail(&mut self, sha: String) {
         let Some(s) = &self.session else { return };
         let root = s.info.root.clone();
-        self.eng.run(LaneId::Detail, s.id, move |r| r.send(Event::Detail(log::detail(&root, &sha))));
+        self.eng.run(LaneId::Detail, s.id, move |r| {
+            r.send(Event::Detail(if sha == log::ALL { log::incoming_detail(&root) } else { log::detail(&root, &sha) }));
+        });
     }
 
     // ------------------------------------------------------------ eventos
@@ -457,7 +470,7 @@ impl App {
                 self.repos.entry(s.info.root.clone()).or_default().summary = Some(Summary::of(&st));
                 let moved = s.set_status(st);
                 if moved {
-                    s.history.stale = true;
+                    s.outdated();
                 }
                 if s.tab == Tab::Changes {
                     self.load_diff();
@@ -470,7 +483,7 @@ impl App {
             }
             Event::Refs(Ok(r)) => {
                 if *s.refs != r {
-                    s.history.stale = true;
+                    s.outdated();
                 }
                 s.set_refs(r);
                 self.sync_log();
@@ -478,7 +491,7 @@ impl App {
             Event::Refs(Err(_)) => {}
             Event::Log { query, skip, result, unpushed } => {
                 let h = &mut s.history;
-                if query != h.applied {
+                if h.incoming || query != h.applied {
                     return;
                 }
                 h.loading = false;
@@ -496,6 +509,40 @@ impl App {
                         if !keep && let Some(first) = h.commits.first().map(|c| c.sha.to_string()) {
                             self.cmds.push(Cmd::SelectCommit(first));
                         }
+                    }
+                    Err(e) => self.fail(e),
+                }
+            }
+            Event::Incoming { result, files, conflicts } => {
+                let h = &mut s.history;
+                if !h.incoming {
+                    return;
+                }
+                (h.loading, h.loaded, h.complete) = (false, true, true);
+                h.arriving = files;
+                h.conflicts = conflicts.map(|c| c.into_iter().collect());
+                match result {
+                    Ok(p) if p.commits.is_empty() => {
+                        h.commits.clear();
+                        (h.selected, h.detail, h.file) = (None, None, None);
+                        h.pane.reset();
+                    }
+                    Ok(p) => {
+                        let all = log::Commit {
+                            sha: log::ALL.into(),
+                            parents: Box::default(),
+                            author: Box::default(),
+                            email: Box::default(),
+                            time: 0,
+                            date: Box::default(),
+                            refs: Box::default(),
+                            subject: "Todos los cambios juntos".into(),
+                            graph: Default::default(),
+                        };
+                        h.commits = std::iter::once(all).chain(p.commits).collect();
+                        // El resumen también cambia cuando llegan más commits: se relee siempre.
+                        let keep = h.selected.take().filter(|x| h.commits.iter().any(|c| *c.sha == **x));
+                        self.cmds.push(Cmd::SelectCommit(keep.unwrap_or(log::ALL.into())));
                     }
                     Err(e) => self.fail(e),
                 }
@@ -539,7 +586,7 @@ impl App {
     /// Recarga el historial solo si se está viendo y quedó viejo.
     fn sync_log(&mut self) {
         let Some(s) = &self.session else { return };
-        if s.loaded && s.tab == Tab::History && (s.history.stale || !s.history.loaded) && !s.history.loading {
+        if s.loaded && s.tab != Tab::Changes && (s.history.stale || !s.history.loaded) && !s.history.loading {
             self.load_log(false);
         }
     }
@@ -722,13 +769,13 @@ impl App {
             }
             Cmd::Refresh => {
                 if let Some(s) = &mut self.session {
-                    s.history.stale = true;
+                    s.outdated();
                 }
                 self.refresh(true);
             }
             Cmd::Tab(t) => {
                 if let Some(s) = &mut self.session {
-                    s.tab = t;
+                    s.show_tab(t);
                 }
                 self.sync_log();
                 self.load_diff();
@@ -1093,6 +1140,7 @@ impl App {
             (CS, Key::E, Cmd::OpenEditor(None)),
             (C, Key::Num1, Cmd::Tab(Tab::Changes)),
             (C, Key::Num2, Cmd::Tab(Tab::History)),
+            (C, Key::Num3, Cmd::Tab(Tab::Incoming)),
             (C, Key::R, Cmd::Refresh),
             (C, Key::B, Cmd::ToggleSidebar),
         ] {
@@ -1129,7 +1177,7 @@ impl App {
             CentralPanel::default().frame(Frame::new().fill(p.panel)).show(ui, |ui| {
                 match self.session.as_ref().map(|s| s.tab) {
                     Some(Tab::Changes) => changes::show(self, ui),
-                    Some(Tab::History) => history::show(self, ui),
+                    Some(Tab::History | Tab::Incoming) => history::show(self, ui),
                     None => {}
                 }
             });

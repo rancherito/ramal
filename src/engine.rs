@@ -5,7 +5,7 @@
 
 use crate::git::cmd::Progress;
 use crate::git::diff::Diff;
-use crate::git::history::{Detail, Page};
+use crate::git::history::{CommitFile, Detail, Page};
 use crate::git::refs::Refs;
 use crate::git::status::{RepoInfo, Status};
 use crate::git::{GitError, Result};
@@ -71,6 +71,8 @@ pub enum Event {
     Status { result: Result<Status>, took: Duration },
     Refs(Result<Refs>),
     Log { query: String, skip: usize, result: Result<Page>, unpushed: Vec<Box<str>> },
+    /// Commits por traer y archivos que chocarían (`None` si no se pudo comprobar).
+    Incoming { result: Result<Page>, files: Vec<CommitFile>, conflicts: Option<Vec<String>> },
     Detail(Result<Detail>),
     Diff { key: DiffKey, result: Result<Diff>, sizes: (Option<u64>, Option<u64>) },
     Progress(Progress),

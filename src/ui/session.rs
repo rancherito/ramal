@@ -4,7 +4,7 @@ use super::diffview::DiffView;
 use crate::engine::DiffKey;
 use crate::git::GitError;
 use crate::git::diff::{Diff, Options};
-use crate::git::history::{Commit, Detail, Graph};
+use crate::git::history::{Commit, CommitFile, Detail, Graph};
 use crate::git::ops::CommitRequest;
 use crate::git::patch::{self, Direction};
 use crate::git::refs::{Refs, web_url};
@@ -19,6 +19,8 @@ use std::time::{Duration, Instant, SystemTime};
 pub enum Tab {
     Changes,
     History,
+    /// Lo que hay en el remoto y todavía no en la rama.
+    Incoming,
 }
 
 /// Líneas elegidas de un archivo, junto al diff exacto que vio el usuario.
@@ -79,6 +81,10 @@ pub struct Changes {
 
 #[derive(Default)]
 pub struct History {
+    pub incoming: bool,
+    pub conflicts: Option<HashSet<String>>,
+    /// Todos los archivos que cambian en lo que está por traer.
+    pub arriving: Vec<CommitFile>,
     pub commits: Vec<Commit>,
     pub graph: Graph,
     pub complete: bool,
@@ -131,7 +137,10 @@ pub struct Session {
     pub web: Option<String>,
     pub tab: Tab,
     pub changes: Changes,
+    /// La lista en pantalla: el historial o lo que está por traer.
     pub history: History,
+    /// La otra de las dos, para volver a ella como estaba.
+    pub other: History,
     pub draft: Draft,
     pub open_sections: [bool; 4],
     pub watcher: Option<RepoWatcher>,
@@ -165,6 +174,7 @@ impl Session {
             tab: Tab::Changes,
             changes: Changes::default(),
             history: History::default(),
+            other: History { incoming: true, ..Default::default() },
             draft: Draft::default(),
             open_sections: [true, false, true, true],
             watcher: None,
@@ -205,6 +215,21 @@ impl Session {
         self.status = Arc::new(st);
         self.loaded = true;
         moved
+    }
+
+    pub fn show_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        if tab != Tab::Changes && self.history.incoming != (tab == Tab::Incoming) {
+            std::mem::swap(&mut self.history, &mut self.other);
+            // Una lectura a medias ya no encontrará su lista: se repite al volver.
+            if std::mem::take(&mut self.other.loading) {
+                self.other.stale = true;
+            }
+        }
+    }
+
+    pub fn outdated(&mut self) {
+        (self.history.stale, self.other.stale) = (true, true);
     }
 
     pub fn file(&self, path: &str) -> Option<&FileChange> {
