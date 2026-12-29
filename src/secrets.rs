@@ -200,7 +200,13 @@ fn key_file(path: &str) -> bool {
     !sample && (env || ext || ["id_rsa", "id_ed25519", "id_ecdsa", ".pgpass", "credentials.json"].contains(&n.as_str()))
 }
 
-fn generated(path: &str) -> bool {
+/// Su contenido no debe salir del equipo, cambie lo que cambie.
+pub fn never_share(path: &str) -> bool {
+    key_file(path)
+}
+
+/// Escrito por una herramienta: leerlo no dice nada del cambio.
+pub fn generated(path: &str) -> bool {
     let n = base_name(path);
     let vendored = path.split('/').any(|d| d == "node_modules" || d == "vendor");
     vendored || n.ends_with(".lock") || n.ends_with(".min.js") || n.ends_with(".map") || n == "package-lock.json" || n == "pnpm-lock.yaml"

@@ -31,6 +31,7 @@ pub enum Icon {
     Trash,
     Play,
     Pause,
+    Spark,
 }
 
 /// Dibuja el ícono centrado; el trazo se diseñó en una cuadrícula de 16×16.
@@ -161,6 +162,19 @@ pub fn draw(p: &Painter, center: Pos2, size: f32, icon: Icon, color: Color32) {
             line(&[(4.0, 4.6), (4.8, 13.8), (11.2, 13.8), (12.0, 4.6)]);
             line(&[(6.8, 7.0), (7.0, 11.4)]);
             line(&[(9.2, 7.0), (9.0, 11.4)]);
+        }
+        Icon::Spark => {
+            // Un destello de cuatro puntas y otro pequeño.
+            let star = |x: f32, y: f32, r: f32| {
+                let n = r * 0.28;
+                line(&[
+                    (x, y - r), (x + n, y - n), (x + r, y), (x + n, y + n), (x, y + r),
+                    (x - n, y + n), (x - r, y), (x - n, y - n), (x, y - r),
+                ]);
+            };
+            star(6.8, 9.0, 5.6);
+            line(&[(13.0, 1.4), (13.0, 5.0)]);
+            line(&[(11.2, 3.2), (14.8, 3.2)]);
         }
         Icon::User => {
             ring(8.0, 5.4, 2.8);

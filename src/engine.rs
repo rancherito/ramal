@@ -3,6 +3,7 @@
 //! Cada carril es un hilo. Los de lectura conservan solo el último pedido: al
 //! recorrer una lista rápido no se acumulan diffs que ya nadie va a mirar.
 
+use crate::ai::Written;
 use crate::git::cmd::Progress;
 use crate::git::diff::Diff;
 use crate::git::history::{CommitFile, Detail, Page};
@@ -79,6 +80,8 @@ pub enum Event {
     Diff { key: DiffKey, result: Result<Diff>, sizes: (Option<u64>, Option<u64>), media: Loaded },
     Progress(Progress),
     Done { result: Result<Outcome> },
+    /// Se terminó de escribir el mensaje del commit.
+    Written(Result<Written>),
     /// Terminó una consulta de fondo; `key` es la carpeta de git.
     BackgroundFetch { key: PathBuf, result: Result<()>, summary: Option<Summary> },
     FilesChanged,
@@ -134,10 +137,12 @@ pub enum LaneId {
     /// Aparte de `Status`: releer el repositorio actual no debe cancelar la
     /// apertura de otro.
     Open,
+    /// Tarda varios segundos: no debe frenar a los demás.
+    Write,
 }
 
 pub struct Engine {
-    lanes: [Lane; 9],
+    lanes: [Lane; 10],
     tx: Sender<(u64, Event)>,
     pub rx: Receiver<(u64, Event)>,
     ctx: egui::Context,
@@ -172,6 +177,7 @@ impl Engine {
             Lane::new("repos", true),
             Lane::new("sync", false),
             Lane::new("open", true),
+            Lane::new("write", false),
         ];
         Self { lanes, tx, rx, ctx }
     }

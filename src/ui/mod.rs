@@ -17,6 +17,7 @@ pub mod theme;
 pub mod topbar;
 pub mod widgets;
 
+use crate::ai::{self, Written};
 use crate::config::{Config, Damage, Repo, Theme};
 use crate::engine::{DiffKey, Engine, Loaded, Event, LaneId, Outcome};
 use crate::git::cmd::{Cancel, Progress};
@@ -35,7 +36,7 @@ use crate::sync::{self, Next};
 use crate::watcher::{self, RepoWatcher};
 use egui::{CentralPanel, Frame, Id, Key, KeyboardShortcut, Modifiers, Panel, Ui};
 use modals::Modal;
-use session::{Draft, Session, Tab};
+use session::{Draft, Session, Tab, Writing};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -62,6 +63,11 @@ pub enum Cmd {
     /// Tras el aviso de credenciales, por decisión del usuario.
     CommitAnyway,
     Exclude(Vec<String>),
+    /// Pedirle a la IA el mensaje del commit.
+    Write,
+    /// Lo mismo, aunque reemplace lo que ya estaba escrito.
+    WriteAnyway,
+    CancelWrite,
     UndoCommit,
     SetAmend(bool),
     Discard(Vec<FileChange>),
@@ -686,6 +692,7 @@ impl App {
                 }
             },
             Event::FilesChanged => s.dirty = true,
+            Event::Written(result) => self.written(result),
             _ => {}
         }
     }
@@ -695,6 +702,30 @@ impl App {
         let Some(s) = &self.session else { return };
         if s.loaded && s.tab != Tab::Changes && (s.history.stale || !s.history.loaded) && !s.history.loading {
             self.load_log(false);
+        }
+    }
+
+    fn written(&mut self, result: Result<Written, GitError>) {
+        // Lo cancelado llega tarde: puede haber ya otro pedido en camino.
+        let cancelled = result.as_ref().is_err_and(|e| e.cancelled);
+        let Some(s) = self.session.as_mut().filter(|s| s.writing.is_some() && !cancelled) else { return };
+        s.writing = None;
+        match result {
+            Ok(Written::Message(m)) => {
+                s.draft.set(&m);
+                s.draft.written = Some(s.draft.message());
+                self.toasts.retain(|t| t.error.is_none());
+            }
+            Ok(Written::Secrets(found)) => self.modal = Some(Modal::Secrets { found, writing: true }),
+            Ok(Written::SignIn(cmd)) => {
+                self.modal = Some(Modal::confirm(
+                    &format!("Falta iniciar sesión en {}", self.cfg.ai_writer.name()),
+                    &format!("Ejecuta esto en la terminal y vuelve a intentarlo:\n{cmd}"),
+                    "Copiar comando",
+                    Cmd::CopyText(cmd),
+                ));
+            }
+            Err(e) => self.fail(e),
         }
     }
 
@@ -733,7 +764,7 @@ impl App {
             }
             Ok(Outcome::Secrets(found)) => {
                 if current {
-                    self.modal = Some(Modal::Secrets(found));
+                    self.modal = Some(Modal::Secrets { found, writing: false });
                 }
             }
             Ok(Outcome::Uncommitted(m)) => {
@@ -966,6 +997,30 @@ impl App {
                     }
                     ops::commit(i, &req).map(|()| Outcome::Committed)
                 });
+            }
+            Cmd::Write if self.session.as_ref().is_some_and(|s| s.draft.is_own()) => {
+                self.modal = Some(Modal::confirm(
+                    "Reemplazar tu mensaje",
+                    &format!("{} escribirá otro y se perderá lo que tienes escrito.", self.cfg.ai_writer.name()),
+                    "Reemplazar",
+                    Cmd::WriteAnyway,
+                ));
+            }
+            Cmd::Write | Cmd::WriteAnyway => {
+                let Some(s) = self.session.as_mut().filter(|s| changes::can_write(s)) else { return };
+                let (target, unborn, amend) = (s.commit_target(), s.status.head.is_none(), s.draft.amend);
+                let (id, root, cancel, by) = (s.id, s.info.root.clone(), Cancel::default(), self.cfg.ai_writer);
+                s.writing = Some(Writing(cancel.clone()));
+                self.eng.run(LaneId::Write, id, move |r| {
+                    let amends = amend.then(|| ops::last_message(&root).ok()).flatten();
+                    let input = ai::Input { target, patches: Vec::new(), unborn, amends };
+                    r.send(Event::Written(ai::write(&root, &input, by, &cancel)));
+                });
+            }
+            Cmd::CancelWrite => {
+                if let Some(s) = &mut self.session {
+                    s.writing = None;
+                }
             }
             Cmd::UndoCommit => {
                 self.op("Deshaciendo commit", |i| ops::undo_commit(&i.root).map(Outcome::Uncommitted));

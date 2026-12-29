@@ -1,5 +1,6 @@
 //! Preferencias guardadas en disco.
 
+use crate::ai::Writer;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -64,6 +65,9 @@ pub struct Config {
     pub splash: bool,
     /// Avisar si un commit parece incluir credenciales.
     pub check_secrets: bool,
+    /// Ofrecer que una IA escriba el mensaje del commit, y cuál.
+    pub ai_messages: bool,
+    pub ai_writer: Writer,
     /// El archivo en disco tenía algo ilegible.
     #[serde(skip)]
     pub damage: Option<Damage>,
@@ -91,6 +95,8 @@ impl Default for Config {
             background: true,
             splash: true,
             check_secrets: true,
+            ai_messages: true,
+            ai_writer: Writer::Claude,
             damage: None,
             stamp: None,
         }

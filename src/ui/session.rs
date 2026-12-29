@@ -4,6 +4,7 @@ use super::diffview::DiffView;
 use super::preview::Preview;
 use crate::engine::{DiffKey, Loaded};
 use crate::git::GitError;
+use crate::git::cmd::Cancel;
 use crate::git::diff::{Diff, Options};
 use crate::git::history::{Commit, CommitFile, Detail, Graph};
 use crate::git::ops::CommitRequest;
@@ -130,6 +131,8 @@ pub struct Draft {
     pub summary: String,
     pub body: String,
     pub amend: bool,
+    /// El mensaje tal como lo escribió la IA, para saber si alguien lo editó.
+    pub written: Option<String>,
 }
 
 impl Draft {
@@ -143,8 +146,22 @@ impl Draft {
         (self.summary, self.body) = (s.to_owned(), b.trim().to_owned());
     }
 
+    /// Hay algo escrito por una persona.
+    pub fn is_own(&self) -> bool {
+        !self.is_empty() && self.written.as_ref() != Some(&self.message())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.summary.trim().is_empty() && self.body.trim().is_empty()
+    }
+}
+
+/// Un mensaje en camino. Si se cierra el repositorio, se deja de esperar.
+pub struct Writing(pub Cancel);
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        self.0.cancel();
     }
 }
 
@@ -163,6 +180,7 @@ pub struct Session {
     /// La otra de las dos, para volver a ella como estaba.
     pub other: History,
     pub draft: Draft,
+    pub writing: Option<Writing>,
     pub open_sections: [bool; 4],
     pub watcher: Option<RepoWatcher>,
     pub dirty: bool,
@@ -199,6 +217,7 @@ impl Session {
             history: History::default(),
             other: History { incoming: true, ..Default::default() },
             draft: Draft::default(),
+            writing: None,
             open_sections: [true, false, true, true],
             watcher: None,
             dirty: false,

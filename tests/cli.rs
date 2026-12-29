@@ -282,3 +282,127 @@ fn mistakes_are_reported() {
     t.err(&["pull", "sobra"], 2);
     assert!(t.raw(&["help"]).status.success());
 }
+
+/// Un `claude` de mentira: guarda lo que recibe y responde lo que se le diga.
+#[cfg(unix)]
+#[test]
+fn claude_proposes_a_message() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = T(tempfile::tempdir().unwrap());
+    t.repo("r");
+    let bin = t.root().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    t.write("bin/claude", "#!/bin/sh\nd=$(dirname \"$0\")\ncat > \"$d/in\"\nenv > \"$d/env\"\ncat \"$d/out\"\n");
+    std::fs::set_permissions(bin.join("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let ask = |args: &[&str]| {
+        let _ = std::fs::remove_file(bin.join("in"));
+        Command::new(env!("CARGO_BIN_EXE_ramal"))
+            .args([&["message", "-r", "r"], args].concat())
+            .env("RAMAL_CONFIG_DIR", t.root().join("cfg"))
+            .env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()))
+            .env("ANTHROPIC_BASE_URL", "https://otro.example")
+            .current_dir(t.root())
+            .output()
+            .unwrap()
+    };
+    t.write("bin/out", r#"{"is_error":false,"result":"feat: agrega a\n\nPorque hacía falta."}"#);
+    t.write("r/viejo.txt", "uno\n");
+    t.ok(&["commit", "-r", "r", "-m", "chore: base", "--all"]);
+    t.write("r/a.ts", "const a = 1;\n");
+    t.write("r/b.ts", "const b = 2;\n");
+    t.write("r/package-lock.json", "{\"ruido\": 1}\n");
+
+    let v: Value = serde_json::from_slice(&ask(&["a.ts", "package-lock.json"]).stdout).unwrap();
+    assert_eq!((&v["summary"], &v["body"]), (&"feat: agrega a".into(), &"Porque hacía falta.".into()));
+    let sent = t.read("bin/in");
+    assert!(sent.contains("+const a = 1;") && sent.contains("chore: base"), "{sent}");
+    assert!(sent.contains("package-lock.json") && !sent.contains("ruido"), "de lo generado, solo el nombre");
+    assert!(!sent.contains("const b"), "solo va lo elegido");
+    assert!(!t.read("bin/env").contains("otro.example"), "siempre a la cuenta de Claude");
+    assert_eq!(t.ok(&["log", "-r", "r"]).as_array().unwrap().len(), 1, "no hace el commit");
+
+    // Con una credencial no se llama a nadie, y su valor no aparece en la respuesta.
+    let pw = format!("Clav3{}", "Segura");
+    t.write("r/b.ts", &format!("const c = {{ password: '{pw}' }};\n"));
+    let o = ask(&["--all"]);
+    let e = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(o.status.code() == Some(1) && e.contains("b.ts") && !e.contains(&pw), "{e}");
+    assert!(!bin.join("in").exists());
+
+    // Al quitar una credencial se dice qué archivo cambió, no qué decía.
+    t.ok(&["commit", "-r", "r", "-m", "x", "--all", "--allow-secrets"]);
+    t.write("r/b.ts", "const c = leer();\n");
+    assert!(ask(&["--all"]).status.success());
+    let sent = t.read("bin/in");
+    assert!(sent.contains("modified b.ts") && !sent.contains(&pw), "{sent}");
+
+    t.write("bin/out", r#"{"is_error":true,"result":"Not logged in · Please run /login"}"#);
+    assert!(String::from_utf8_lossy(&ask(&["--all"]).stderr).contains("claude auth login"));
+    t.ok(&["config", "ai_messages", "false"]);
+    assert_eq!(ask(&["--all"]).status.code(), Some(1));
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_proposes_a_message_without_its_tools() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = T(tempfile::tempdir().unwrap());
+    t.repo("r");
+    let bin = t.root().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    // Falla como la versión real si se le pasa un ajuste que no conoce.
+    let fake = r#"#!/bin/sh
+d=$(dirname "$0")
+case "$1" in
+  login) cat "$d/session"; grep -q "^Logged" "$d/session" ;;
+  features) printf 'shell_tool  stable  true\napps  stable  true\nmemories  stable  false\n' ;;
+  exec)
+    echo "$@" >> "$d/args"
+    case "$*" in *skills.include*) [ -f "$d/old" ] && { echo "Error: unknown configuration field" >&2; exit 1; } ;; esac
+    cat > "$d/in"; env > "$d/env"; cat "$d/out" ;;
+esac
+"#;
+    t.write("bin/codex", fake);
+    std::fs::set_permissions(bin.join("codex"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let ask = |extra: &[&str]| {
+        for f in ["in", "args"] {
+            let _ = std::fs::remove_file(bin.join(f));
+        }
+        Command::new(env!("CARGO_BIN_EXE_ramal"))
+            .args([&["message", "-r", "r", "--all"], extra].concat())
+            .env("RAMAL_CONFIG_DIR", t.root().join("cfg"))
+            .env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()))
+            .env("OPENAI_BASE_URL", "https://otro.example")
+            .current_dir(t.root())
+            .output()
+            .unwrap()
+    };
+    let said = r#"{"type":"item.completed","item":{"type":"agent_message","text":"feat: agrega a"}}"#;
+    t.write("bin/out", said);
+    t.write("bin/session", "Logged in using ChatGPT\n");
+    t.write("r/a.ts", "const a = 1;\n");
+
+    let v: Value = serde_json::from_slice(&ask(&["--with", "codex"]).stdout).unwrap();
+    assert_eq!((&v["summary"], &v["body"]), (&"feat: agrega a".into(), &"".into()));
+    let args = t.read("bin/args");
+    for want in ["--sandbox read-only", "--ignore-user-config", "--ephemeral", "--disable shell_tool", "--disable apps"] {
+        assert!(args.contains(want), "{want}: {args}");
+    }
+    assert!(!args.contains("--disable memories"), "solo apaga lo que está encendido");
+    assert!(t.read("bin/in").contains("+const a = 1;") && !t.read("bin/env").contains("otro.example"));
+
+    // Otra versión no conoce los ajustes que recortan el envío: se repite sin ellos.
+    t.write("bin/old", "");
+    t.ok(&["config", "ai_writer", "codex"]);
+    assert!(ask(&[]).status.success());
+    let args = t.read("bin/args");
+    assert!(args.lines().count() == 2 && args.lines().all(|l| l.contains("--disable shell_tool")));
+
+    t.write("bin/out", r#"{"type":"turn.failed","error":{"message":"modelo no admitido"}}"#);
+    assert!(String::from_utf8_lossy(&ask(&[]).stderr).contains("modelo no admitido"));
+    // Sin sesión no se envía nada.
+    t.write("bin/session", "Not logged in\n");
+    let o = ask(&[]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("codex login") && !bin.join("in").exists());
+    assert_eq!(ask(&["--with", "otro"]).status.code(), Some(2));
+}

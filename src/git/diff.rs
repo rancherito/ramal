@@ -60,6 +60,28 @@ impl Diff {
         self.text == other.text && self.header == other.header
     }
 
+    /// El diff completo como texto, en el formato de git.
+    pub fn patch(&self) -> String {
+        let mut s = self.header.clone();
+        for (i, l) in self.lines.iter().enumerate() {
+            match l.kind {
+                LineKind::Hunk => {}
+                LineKind::Context => s.push(' '),
+                LineKind::Add => s.push('+'),
+                LineKind::Del => s.push('-'),
+            }
+            s.push_str(self.text(i));
+            s.push('\n');
+            if l.no_eol {
+                s.push_str("\\ No newline at end of file\n");
+            }
+        }
+        if self.truncated {
+            s.push_str("# diff recortado a 12 MB\n");
+        }
+        s
+    }
+
     /// Se pueden elegir líneas sueltas para el commit.
     pub fn selectable(&self) -> bool {
         !self.binary && !self.truncated && !self.lossy && self.added + self.deleted > 0

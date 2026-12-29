@@ -2,7 +2,7 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -164,7 +164,7 @@ fn spawn_err(e: std::io::Error) -> GitError {
     GitError::new(format!("No se pudo ejecutar git: {e}"))
 }
 
-fn failure(out: &Output) -> GitError {
+fn failure(out: &std::process::Output) -> GitError {
     let err = String::from_utf8_lossy(&out.stderr);
     let std = String::from_utf8_lossy(&out.stdout);
     let mut text = err.trim().to_owned();
@@ -219,7 +219,7 @@ pub fn read_capped(repo: &Path, args: &[&str], max: usize) -> Result<(Vec<u8>, b
     if truncated || status.success() || status.code() == Some(1) && !errors {
         return Ok((buf, truncated));
     }
-    Err(failure(&Output { status, stdout: Vec::new(), stderr }))
+    Err(failure(&std::process::Output { status, stdout: Vec::new(), stderr }))
 }
 
 /// Recorre la salida separada por NUL sin guardarla entera.
@@ -337,6 +337,45 @@ impl Cancel {
     }
 }
 
+/// Respuesta de un programa que no es git.
+pub struct Output {
+    pub ok: bool,
+    pub out: String,
+    pub err: String,
+}
+
+/// Ejecuta un programa, con `input` por la entrada, hasta que termine, se
+/// cancele o pase `limit`.
+pub fn talk(mut c: Command, input: &str, limit: Duration, cancel: &Cancel) -> Result<Output> {
+    let broken = |e: std::io::Error| GitError::new(format!("No se pudo ejecutar: {e}"));
+    let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(broken)?;
+    let (mut stdin, mut stdout, mut stderr) =
+        (child.stdin.take().unwrap(), child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    cancel.adopt(child);
+    let text = input.to_owned();
+    std::thread::spawn(move || {
+        let _ = stdin.write_all(text.as_bytes());
+    });
+    let errors = std::thread::spawn(move || {
+        let mut v = Vec::new();
+        let _ = stderr.read_to_end(&mut v);
+        String::from_utf8_lossy(&v).trim().to_owned()
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut v = Vec::new();
+        let _ = stdout.read_to_end(&mut v);
+        let _ = tx.send(String::from_utf8_lossy(&v).into_owned());
+    });
+    let out = rx.recv_timeout(limit);
+    if out.is_err() {
+        cancel.cancel();
+    }
+    let ended = cancel.finish();
+    let Ok(out) = out else { return Err(GitError::new("No respondió a tiempo. Vuelve a intentarlo.")) };
+    Ok(Output { ok: ended?, out, err: errors.join().unwrap_or_default() })
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Progress {
     pub text: String,
@@ -431,6 +470,6 @@ pub fn write_progress(
     if status.success() {
         Ok(())
     } else {
-        Err(failure(&Output { status, stdout, stderr: log.into_bytes() }))
+        Err(failure(&std::process::Output { status, stdout, stderr: log.into_bytes() }))
     }
 }

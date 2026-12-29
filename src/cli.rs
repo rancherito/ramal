@@ -6,12 +6,13 @@
 
 use crate::config::{Config, Repo};
 use crate::git::cmd::Cancel;
-use crate::git::diff::{self, Diff, LineKind, Options};
+use crate::git::diff::{self, Options};
 use crate::git::history::{self, Label};
 use crate::git::ops::{self, CommitRequest, Push};
 use crate::git::refs::{self, Refs};
 use crate::git::status::{self, FileChange, FileKind, RepoInfo, Status};
 use crate::git::{GitError, cmd};
+use crate::ai::{self, Writer, Written};
 use crate::{desktop, github};
 use crate::repos;
 use crate::secrets::{self, Finding, Target};
@@ -52,6 +53,8 @@ Consultar
 Commits
   commit   [-r REPO] -m MENSAJE (--all | ARCHIVO... | --patch RUTA) [--allow-secrets]
   commit   [-r REPO] --amend [-m MENSAJE] [--all | ARCHIVO...]
+  message  [-r REPO] (--all | ARCHIVO... | --patch RUTA) [--with claude|codex]
+                                         lo escribe una IA; no hace el commit
   undo     [-r REPO]                     deshace el último, si no se ha enviado
   revert   [-r REPO] SHA
   pick     [-r REPO] SHA                 lo aplica en la rama actual
@@ -88,6 +91,8 @@ App y cuenta
 `--patch -` lee un parche de la entrada: sirve para incluir solo unas líneas.
 Si lo agregado parece llevar credenciales, falla y dice dónde; usa
 --allow-secrets solo si una persona lo revisó.
+`message` envía esos cambios a Anthropic (Claude Code) o a OpenAI (Codex), con tu
+cuenta. Sin --with usa el ajuste `ai_writer`. Si llevan credenciales, no envía nada.
 Forzar un envío usa --force-with-lease: no pisa commits que no hayas visto.
 ";
 
@@ -112,6 +117,7 @@ const COMMANDS: &[(&str, &[&str], usize)] = &[
     ("secrets", &["-r"], 0),
     ("web", &["-r"], 0),
     ("commit", &["-r", "-m", "--all", "--patch", "--amend", "--allow-secrets"], MANY),
+    ("message", &["-r", "--all", "--patch", "--with"], MANY),
     ("undo", &["-r"], 0),
     ("revert", &["-r"], 1),
     ("pick", &["-r"], 1),
@@ -145,7 +151,8 @@ const MANY: usize = usize::MAX;
 enum Fail {
     Usage(String),
     Git(GitError),
-    Secrets(Vec<Finding>),
+    /// Qué no se hizo por ellas, y dónde están.
+    Secrets(&'static str, Vec<Finding>),
     /// Es difícil de revertir: hay que repetirlo con `--yes`.
     Confirm(String),
     /// Quedó a medias: el estado dice qué falta resolver.
@@ -193,8 +200,8 @@ impl Args {
 }
 
 fn parse(cmd: &str, args: &[String]) -> Res<Args> {
-    const VALUED: [&str; 10] =
-        ["-r", "-m", "-n", "--alias", "--filter", "--search", "--patch", "--lines", "--owner", "--name"];
+    const VALUED: [&str; 11] =
+        ["-r", "-m", "-n", "--alias", "--filter", "--search", "--patch", "--lines", "--owner", "--name", "--with"];
     let Some((_, allowed, max)) = COMMANDS.iter().find(|c| c.0 == cmd) else {
         return usage(format!("comando desconocido: {cmd}"));
     };
@@ -290,27 +297,6 @@ fn pick(st: &Status, r: &RepoInfo, names: &[String]) -> Res<Vec<FileChange>> {
         }
     }
     Ok(v)
-}
-
-fn patch(d: &Diff) -> String {
-    let mut s = d.header.clone();
-    for (i, l) in d.lines.iter().enumerate() {
-        match l.kind {
-            LineKind::Hunk => {}
-            LineKind::Context => s.push(' '),
-            LineKind::Add => s.push('+'),
-            LineKind::Del => s.push('-'),
-        }
-        s.push_str(d.text(i));
-        s.push('\n');
-        if l.no_eol {
-            s.push_str("\\ No newline at end of file\n");
-        }
-    }
-    if d.truncated {
-        s.push_str("# diff recortado a 12 MB\n");
-    }
-    s
 }
 
 fn idle(st: &Status) -> Res<()> {
@@ -441,9 +427,9 @@ fn app(action: &str) -> Res<Value> {
     Ok(state())
 }
 
-const SETTINGS: [&str; 10] = [
-    "theme", "background", "splash", "auto_fetch", "check_secrets", "split_diff", "ignore_space", "sidebar", "editor",
-    "clone_dir",
+const SETTINGS: [&str; 12] = [
+    "theme", "background", "splash", "auto_fetch", "check_secrets", "ai_messages", "ai_writer", "split_diff",
+    "ignore_space", "sidebar", "editor", "clone_dir",
 ];
 
 fn settings(a: &Args, cfg: &mut Config) -> Res<Value> {
@@ -537,7 +523,7 @@ fn query(cmd: &str, a: &Args, r: &RepoInfo, st: &Status) -> Option<Res<Value>> {
             let files = if a.rest.is_empty() { st.files.clone() } else { pick(st, r, &a.rest)? };
             let mut out = String::new();
             for f in files.iter().filter(|f| !(f.untracked && f.submodule)) {
-                out.push_str(&patch(&diff::worktree(root, f, st.head.is_none(), Options::default())?));
+                out.push_str(&diff::worktree(root, f, st.head.is_none(), Options::default())?.patch());
             }
             Ok(Value::String(out))
         }
@@ -646,7 +632,7 @@ fn patches(root: &Path, d: &history::Detail, only: &[String]) -> Res<Value> {
     let mut out = String::new();
     for f in d.files.iter().filter(|f| only.is_empty() || only.contains(&f.path.as_str())) {
         let o = Options::default();
-        out.push_str(&patch(&diff::commit(root, d.parent.as_deref(), &d.rev, &f.path, f.orig.as_deref(), o)?));
+        out.push_str(&diff::commit(root, d.parent.as_deref(), &d.rev, &f.path, f.orig.as_deref(), o)?.patch());
     }
     Ok(Value::String(out))
 }
@@ -669,6 +655,22 @@ fn commit(a: &Args, r: &RepoInfo, st: &Status) -> Res<()> {
         None => return usage("falta -m MENSAJE"),
     };
     idle(st)?;
+    let (files, patches) = chosen(a, r, st, amend)?;
+    if !a.has("--allow-secrets") {
+        let target = Target { files: files.clone(), parts: Vec::new() };
+        let mut found = secrets::scan(root, st.head.is_none(), &target);
+        found.extend(patches.iter().flat_map(|p| secrets::scan_patch(&String::from_utf8_lossy(p))));
+        if !found.is_empty() {
+            return Err(Fail::Secrets("No se hizo el commit", found));
+        }
+    }
+    Ok(ops::commit(r, &CommitRequest { files, patches, message, amend })?)
+}
+
+type Chosen = (Vec<FileChange>, Vec<Vec<u8>>);
+
+/// Lo que se pidió incluir: todo, unos archivos o un parche.
+fn chosen(a: &Args, r: &RepoInfo, st: &Status, none_is_fine: bool) -> Res<Chosen> {
     let (mut files, mut patches) = (Vec::new(), Vec::new());
     match (a.has("--all"), a.rest.is_empty(), a.get("--patch")) {
         (true, true, None) => {
@@ -676,21 +678,36 @@ fn commit(a: &Args, r: &RepoInfo, st: &Status) -> Res<()> {
         }
         (false, false, None) => files = pick(st, r, &a.rest)?,
         (false, true, Some(p)) => patches.push(read_patch(p)?),
-        (false, true, None) if amend => {}
+        (false, true, None) if none_is_fine => {}
         _ => return usage("indica los archivos, --all o --patch"),
     }
-    if files.is_empty() && patches.is_empty() && !amend {
+    if files.is_empty() && patches.is_empty() && !none_is_fine {
         return fail("No hay cambios para incluir");
     }
-    if !a.has("--allow-secrets") {
-        let target = Target { files: files.clone(), parts: Vec::new() };
-        let mut found = secrets::scan(root, st.head.is_none(), &target);
-        found.extend(patches.iter().flat_map(|p| secrets::scan_patch(&String::from_utf8_lossy(p))));
-        if !found.is_empty() {
-            return Err(Fail::Secrets(found));
-        }
+    Ok((files, patches))
+}
+
+/// Propone el mensaje; el commit lo hace quien lo pidió.
+fn message(a: &Args, cfg: &Config, r: &RepoInfo, st: &Status) -> Res<Value> {
+    if !cfg.ai_messages {
+        return fail("Está desactivado. Se activa con `ramal config ai_messages true`.");
     }
-    Ok(ops::commit(r, &CommitRequest { files, patches, message, amend })?)
+    let by = match a.get("--with") {
+        None => cfg.ai_writer,
+        Some("claude") => Writer::Claude,
+        Some("codex") => Writer::Codex,
+        Some(_) => return usage("--with acepta claude o codex"),
+    };
+    let (files, patches) = chosen(a, r, st, false)?;
+    let input = ai::Input { target: Target { files, parts: Vec::new() }, patches, unborn: st.head.is_none(), amends: None };
+    match ai::write(&r.root, &input, by, &Cancel::default())? {
+        Written::Message(m) => {
+            let (summary, body) = m.split_once('\n').unwrap_or((&m, ""));
+            Ok(json!({"message": m, "summary": summary, "body": body.trim()}))
+        }
+        Written::Secrets(found) => Err(Fail::Secrets("No se envió nada", found)),
+        Written::SignIn(cmd) => fail(format!("Falta iniciar sesión en {}. Ejecuta en la terminal: {cmd}", by.name())),
+    }
 }
 
 fn read_patch(from: &str) -> Res<Vec<u8>> {
@@ -886,6 +903,9 @@ fn run(cmd: &str, a: &Args) -> Res<Value> {
     let want = if cmd == "open" { a.rest.first().map(String::as_str) } else { a.get("-r") };
     let r = RepoInfo::open(&resolve(&cfg, want)?)?;
     let st = status::load(&r)?;
+    if cmd == "message" {
+        return message(a, &cfg, &r, &st);
+    }
     if let Some(v) = query(cmd, a, &r, &st) {
         return v;
     }
@@ -1032,8 +1052,8 @@ pub fn main(args: &[String]) -> Option<i32> {
             eprintln!("{}", json!({"error": t, "help": "ramal help"}));
             Some(2)
         }
-        Err(Fail::Secrets(v)) => {
-            let error = "No se hizo el commit: parece incluir credenciales. Que una persona lo revise.";
+        Err(Fail::Secrets(what, v)) => {
+            let error = format!("{what}: los cambios parecen incluir credenciales. Que una persona lo revise.");
             eprintln!("{}", json!({"error": error, "secrets": findings(&v)}));
             Some(1)
         }

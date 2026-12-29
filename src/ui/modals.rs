@@ -4,6 +4,7 @@ use super::theme::{SEMIBOLD, fmt, pal};
 use super::widgets::{self, Btn, Kind};
 use super::icons::Icon;
 use super::{App, Cmd, palette, platform, repolist};
+use crate::ai::Writer;
 use crate::config::{Config, Theme};
 use crate::git::{GitError, ops, refs};
 use crate::git::status::FileChange;
@@ -31,7 +32,8 @@ pub enum Modal {
     /// Repositorios encontrados en una carpeta, y si se agregan.
     Found(Vec<(PathBuf, bool)>),
     Account,
-    Secrets(Vec<Finding>),
+    /// `writing`: iban a Claude, no a un commit.
+    Secrets { found: Vec<Finding>, writing: bool },
     Publish { name: String, owner: String, owners: Vec<String>, private: bool },
 }
 
@@ -162,7 +164,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         return;
     };
     let width = match m {
-        Modal::Clone { .. } | Modal::ErrorDetail(_) | Modal::Found(_) | Modal::Secrets(_) => 560.0,
+        Modal::Clone { .. } | Modal::ErrorDetail(_) | Modal::Found(_) | Modal::Secrets { .. } => 560.0,
         Modal::Settings { .. } => 460.0,
         _ => 420.0,
     };
@@ -187,7 +189,8 @@ fn content(app: &mut App, m: &mut Modal, ui: &mut Ui) -> Flow {
         Modal::Confirm { title: t, body, action, cmd } => {
             title(ui, t);
             dim(ui, body);
-            decide(buttons(ui, action, Kind::Danger, true), || (**cmd).clone())
+            let kind = if matches!(**cmd, Cmd::CopyText(_)) { Kind::Primary } else { Kind::Danger };
+            decide(buttons(ui, action, kind, true), || (**cmd).clone())
         }
         Modal::NewBranch { name, from } => {
             title(ui, "Nueva rama");
@@ -294,7 +297,7 @@ fn content(app: &mut App, m: &mut Modal, ui: &mut Ui) -> Flow {
         }
         Modal::Found(items) => found(items, ui),
         Modal::Account => account(app, ui),
-        Modal::Secrets(found) => secrets(found, ui),
+        Modal::Secrets { found, writing } => secrets(found, *writing, ui),
         Modal::Publish { name, owner, owners, private } => {
             title(ui, "Publicar en GitHub");
             dim(ui, "Se creará el repositorio y se enviará tu rama actual.");
@@ -331,12 +334,17 @@ fn content(app: &mut App, m: &mut Modal, ui: &mut Ui) -> Flow {
 }
 
 /// Dice dónde está cada una, nunca su valor.
-fn secrets(found: &[Finding], ui: &mut Ui) -> Flow {
+fn secrets(found: &[Finding], writing: bool, ui: &mut Ui) -> Flow {
     let p = pal(ui);
     let mut paths: Vec<String> = found.iter().map(|f| f.path.clone()).collect();
     paths.dedup();
-    title(ui, "Este commit parece incluir credenciales");
-    dim(ui, "Una vez enviadas quedan en el historial, aunque luego borres el archivo. Revisa antes de seguir.");
+    if writing {
+        title(ui, "Estos cambios parecen incluir credenciales");
+        dim(ui, "No se envió nada. Quita esos archivos del commit o escribe tú el mensaje.");
+    } else {
+        title(ui, "Este commit parece incluir credenciales");
+        dim(ui, "Una vez enviadas quedan en el historial, aunque luego borres el archivo. Revisa antes de seguir.");
+    }
     ui.add_space(6.0);
     ui.spacing_mut().item_spacing.y = 0.0;
     egui::ScrollArea::vertical().max_height(234.0).auto_shrink([false, true]).show_rows(ui, 26.0, found.len(), |ui, range| {
@@ -360,7 +368,7 @@ fn secrets(found: &[Finding], ui: &mut Ui) -> Flow {
         if quit.on_hover_text("Los desmarca de este commit; siguen en tu carpeta").clicked() {
             flow = Flow::Run(Cmd::Exclude(paths));
         }
-        if Btn::new("Incluir de todos modos").kind(Kind::Danger).height(30.0).show(ui).clicked() {
+        if !writing && Btn::new("Incluir de todos modos").kind(Kind::Danger).height(30.0).show(ui).clicked() {
             flow = Flow::Run(Cmd::CommitAnyway);
         }
         if Btn::new("Cancelar").kind(Kind::Ghost).height(30.0).show(ui).clicked() {
@@ -612,6 +620,18 @@ fn settings(app: &mut App, name: &mut String, email: &mut String, editors: &[&'s
         ui.add_space(4.0);
         if widgets::check(ui, &mut app.cfg.check_secrets, "Avisar si un commit parece incluir credenciales").changed() {
             app.cmds.push(Cmd::SaveConfig);
+        }
+        if widgets::check(ui, &mut app.cfg.ai_messages, "Ofrecer que una IA escriba el mensaje").changed() {
+            app.cmds.push(Cmd::SaveConfig);
+        }
+        if app.cfg.ai_messages {
+            let both = [Writer::Claude, Writer::Codex];
+            let cur = both.iter().position(|w| *w == app.cfg.ai_writer).unwrap_or(0);
+            if let Some(i) = widgets::segmented(ui, "redactor", cur, &both.map(|w| (w.name(), None))) {
+                app.cfg.ai_writer = both[i];
+                app.cmds.push(Cmd::SaveConfig);
+            }
+            dim(ui, &format!("Solo al pulsar el botón, {}", app.cfg.ai_writer.terms()));
         }
         if !editors.is_empty() {
             head(ui, "Editor");

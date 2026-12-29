@@ -7,6 +7,7 @@ use super::session::{DiffPane, Session, divisible, includable};
 use super::theme::{Palette, REGULAR, SEMIBOLD, pal};
 use super::widgets::{self, Btn, Kind, Tri};
 use super::{App, Cmd, pending_text};
+use crate::ai::Writer;
 use crate::git::diff::Options;
 use crate::git::ops::Side;
 use crate::git::status::{FileChange, FileKind};
@@ -15,8 +16,12 @@ use egui::{CentralPanel, Color32, Frame, Id, Key, Margin, Panel, Rect, Role, Sen
 const ROW: f32 = 27.0;
 
 pub fn can_commit(s: &Session, busy: bool) -> bool {
-    let ready = !busy && s.loaded && s.status.pending.is_none();
+    let ready = !busy && s.loaded && s.status.pending.is_none() && s.writing.is_none();
     ready && !s.draft.summary.trim().is_empty() && (s.included() > 0 || (s.draft.amend && s.status.head.is_some()))
+}
+
+pub fn can_write(s: &Session) -> bool {
+    s.loaded && s.status.pending.is_none() && s.writing.is_none() && s.included() > 0
 }
 
 pub fn badge(kind: FileKind, p: &Palette) -> (&'static str, Color32, &'static str) {
@@ -32,6 +37,7 @@ pub fn badge(kind: FileKind, p: &Palette) -> (&'static str, Color32, &'static st
 pub fn show(app: &mut App, ui: &mut Ui) {
     let p = pal(ui);
     let busy = app.busy.is_some();
+    let ai = app.cfg.ai_messages.then_some(app.cfg.ai_writer);
     let split = &mut app.cfg.split_diff;
     let Some(s) = &mut app.session else { return };
     let cmds = &mut app.cmds;
@@ -65,7 +71,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             } else {
                 Panel::bottom("commit")
                     .frame(Frame::new().fill(p.panel).inner_margin(Margin::same(10)))
-                    .show(ui, |ui| commit_box(s, busy, cmds, ui));
+                    .show(ui, |ui| commit_box(s, busy, ai, cmds, ui));
             }
             list(s, busy, cmds, ui);
         });
@@ -339,18 +345,38 @@ pub fn discard_modal(files: Vec<FileChange>) -> Modal {
     Modal::confirm("Descartar cambios", &body, "Descartar", Cmd::Discard(files))
 }
 
-fn commit_box(s: &mut Session, busy: bool, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
+fn commit_box(s: &mut Session, busy: bool, ai: Option<Writer>, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
     let p = pal(ui);
     ui.spacing_mut().item_spacing.y = 7.0;
     let len = s.draft.summary.chars().count();
-    let sum = ui.add(
-        egui::TextEdit::singleline(&mut s.draft.summary)
-            .id(Id::unique("resumen"))
-            .hint_text("Resumen del commit")
-            .desired_width(f32::INFINITY)
-            .margin(Margin { left: 9, right: if len > 50 { 34 } else { 9 }, top: 7, bottom: 7 }),
-    );
-    widgets::name_field(ui, &sum, "Resumen del commit");
+    let writing = s.writing.is_some();
+    let sum = ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let room = if ai.is_some() || writing { 32.0 } else { 0.0 };
+        let waiting = format!("{} está escribiendo…", ai.unwrap_or_default().name());
+        let sum = ui.add_enabled(
+            !writing,
+            egui::TextEdit::singleline(&mut s.draft.summary)
+                .id(Id::unique("resumen"))
+                .hint_text(if writing { waiting.as_str() } else { "Resumen del commit" })
+                .desired_width(ui.available_width() - room)
+                .margin(Margin { left: 9, right: if len > 50 { 34 } else { 9 }, top: 7, bottom: 7 }),
+        );
+        widgets::name_field(ui, &sum, "Resumen del commit");
+        if writing {
+            if widgets::icon_btn(ui, Icon::Close, "Dejar de escribir", false).clicked() {
+                cmds.push(Cmd::CancelWrite);
+            }
+        } else if let Some(by) = ai {
+            let can = can_write(s);
+            let b = ui.add_enabled_ui(can, |ui| widgets::icon_btn(ui, Icon::Spark, "Generar mensaje", false)).inner;
+            if b.on_hover_text(format!("{} {}", by.name(), by.terms())).on_disabled_hover_text("Marca algún archivo para generar el mensaje").clicked() {
+                cmds.push(Cmd::Write);
+            }
+        }
+        sum
+    });
+    let sum = sum.inner;
     if len > 50 {
         // Pasado de 72 la mayoría de herramientas corta el título.
         let c = if len > 72 { p.del } else { p.faint };
@@ -358,7 +384,8 @@ fn commit_box(s: &mut Session, busy: bool, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
         ui.painter().text(at, egui::Align2::RIGHT_CENTER, len, egui::FontId::proportional(11.0), c);
     }
     egui::ScrollArea::vertical().id_salt("cuerpo").max_height(120.0).show(ui, |ui| {
-        let body = ui.add(
+        let body = ui.add_enabled(
+            !writing,
             egui::TextEdit::multiline(&mut s.draft.body)
                 .id(Id::unique("descripción"))
                 .hint_text("Descripción (opcional)")
@@ -370,7 +397,8 @@ fn commit_box(s: &mut Session, busy: bool, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
     });
     if s.status.head.is_some() {
         let mut amend = s.draft.amend;
-        if widgets::check(ui, &mut amend, "Corregir el último commit").changed() {
+        let check = ui.add_enabled_ui(!writing, |ui| widgets::check(ui, &mut amend, "Corregir el último commit")).inner;
+        if check.changed() {
             cmds.push(Cmd::SetAmend(amend));
         }
         if amend && s.status.published() && s.status.ahead == 0 {
