@@ -288,13 +288,30 @@ fn row(s: &mut Session, shown: &[usize], n: usize, busy: bool, cmds: &mut Vec<Cm
         }
         widgets::separator(ui);
         let ok = !busy && s.status.pending.is_none() && group.iter().all(|x| !x.submodule && x.kind != FileKind::Conflicted);
-        let text = if many { format!("Guardar {} en borrador…", group.len()) } else { "Guardar en borrador…".into() };
-        if widgets::item(ui, &text, ok && s.status.head.is_some()) {
-            cmds.push(Cmd::Show(Box::new(Modal::Stash { name: String::new(), files: group.clone() })));
+        // Cada opción dice sobre qué actúa: la fila elegida y las casillas son cosas distintas.
+        let short = match name.char_indices().nth(26) {
+            Some((n, _)) => format!("{}…", &name[..n]),
+            None => name.to_owned(),
+        };
+        let what = if many { format!("los {} seleccionados", group.len()) } else { short };
+        let chosen = s.chosen();
+        let all = format!("los {} marcados", chosen.len());
+        let same = chosen.len() == group.len() && group.iter().all(|g| chosen.contains(g));
+        let bulk = chosen.len() > 1 && !same && !busy && s.status.pending.is_none();
+        let mut sets = vec![(what, group, ok)];
+        if bulk {
+            sets.push((all, chosen, true));
         }
-        let text = if many { format!("Descartar {} archivos…", group.len()) } else { "Descartar cambios…".into() };
-        if widgets::danger_item(ui, &text, ok) {
-            cmds.push(Cmd::Show(Box::new(discard_modal(group))));
+        for (what, files, ok) in &sets {
+            if widgets::item(ui, &format!("Guardar {what} en borrador…"), *ok && s.status.head.is_some()) {
+                cmds.push(Cmd::Show(Box::new(Modal::Stash { name: String::new(), files: files.clone() })));
+            }
+        }
+        widgets::separator(ui);
+        for (what, files, ok) in sets {
+            if widgets::danger_item(ui, &format!("Descartar {what}…"), ok) {
+                cmds.push(Cmd::Show(Box::new(discard_modal(files))));
+            }
         }
     });
 }
