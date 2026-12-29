@@ -20,6 +20,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("Ramal")
             .with_app_id("io.github.rancherito.ramal")
+            .with_icon(icon())
             .with_inner_size(size)
             .with_min_inner_size([760.0, 460.0])
             .with_fullsize_content_view(true)
@@ -34,4 +35,13 @@ fn main() -> eframe::Result {
         Ok(Box::new(app) as Box<dyn eframe::App>)
     };
     eframe::run_native("Ramal", options, Box::new(start))
+}
+
+/// Sin indicarlo, eframe pone su propio ícono al abrir la ventana. En macOS uno
+/// vacío deja el del paquete; en Windows y Linux se usa el nuestro.
+fn icon() -> egui::IconData {
+    if cfg!(target_os = "macos") {
+        return egui::IconData::default();
+    }
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/ramal.png")).unwrap_or_default()
 }
