@@ -93,6 +93,8 @@ pub struct Status {
     pub behind: u32,
     pub files: Vec<FileChange>,
     pub pending: Option<Pending>,
+    /// Archivos en conflicto que aún tienen las marcas de git.
+    pub unresolved: Vec<String>,
 }
 
 impl Status {
@@ -114,6 +116,8 @@ pub fn load(repo: &RepoInfo) -> Result<Status> {
     )?;
     let mut st = parse(&out);
     st.pending = pending(&repo.git_dir);
+    let clash = st.files.iter().filter(|f| f.kind == FileKind::Conflicted);
+    st.unresolved = clash.filter(|f| super::ops::has_markers(&repo.root, &f.path)).map(|f| f.path.clone()).collect();
     Ok(st)
 }
 

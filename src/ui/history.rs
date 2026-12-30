@@ -5,7 +5,7 @@ use super::icons::{self, Icon};
 use super::modals::Modal;
 use super::session::Session;
 use super::theme::{REGULAR, SEMIBOLD, pal};
-use super::widgets;
+use super::widgets::{self, Btn, Kind};
 use super::{App, Cmd};
 use crate::git::history::{ALL, Commit, CommitFile, Edge, Label};
 use egui::{CentralPanel, Frame, Id, Key, Margin, Panel, Rect, Role, Sense, Stroke, Ui, pos2, vec2};
@@ -14,6 +14,10 @@ use std::time::Instant;
 const ROW: f32 = 46.0;
 const LANE: f32 = 13.0;
 const MAX_LANES: u8 = 9;
+
+pub fn filter_id() -> Id {
+    Id::unique("buscar commits")
+}
 
 pub fn show(app: &mut App, ui: &mut Ui) {
     let p = pal(ui);
@@ -35,7 +39,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         Frame::new().inner_margin(Margin { left: 14, right: 14, top: 12, bottom: 10 }).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
             let joint = d.sha == ALL;
-            let message = if joint { "Todos los cambios juntos" } else { &d.message };
+            let stash = s.refs.stashes.iter().find(|x| x.sha == d.sha);
+            let message = if let Some(t) = stash { t.name() } else if joint { "Todos los cambios juntos" } else { &d.message };
             let (title, rest) = message.split_once('\n').unwrap_or((message, ""));
             let mut job = egui::text::LayoutJob::single_section(title.to_owned(), super::theme::fmt(16.0, SEMIBOLD, p.text));
             job.wrap.max_width = ui.available_width();
@@ -49,6 +54,19 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 let n = s.history.commits.len() - 1;
                 let t = if n == 1 { "1 commit".to_owned() } else { format!("{n} commits") };
                 ui.label(egui::RichText::new(format!("{t}, {} archivos", d.files.len())).color(p.dim));
+                return;
+            }
+            if let Some(t) = stash {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(format!("Borrador guardado {}", widgets::ago(t.time))).color(p.dim));
+                    ui.add_space(6.0);
+                    if Btn::new("Recuperar cambios").kind(Kind::Primary).height(26.0).enabled(!busy).show(ui).clicked() {
+                        cmds.push(Cmd::StashPop(t.sha.clone()));
+                    }
+                    if Btn::new("Eliminar…").kind(Kind::Ghost).height(26.0).enabled(!busy).show(ui).clicked() {
+                        cmds.push(Cmd::Show(Box::new(Modal::drop_stash(t))));
+                    }
+                });
                 return;
             }
             ui.horizontal(|ui| {
@@ -67,12 +85,16 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         ui.painter().hline(ui.max_rect().x_range(), line, Stroke::new(1.0, p.line));
         // La lista de archivos ocupa lo justo y deja el resto al diff.
         let want = (d.files.len() as f32 * 26.0 + 10.0).clamp(36.0, 170.0);
-        Panel::top(egui::Id::unique(("archivos", d.files.len().min(7))))
+        // Con un solo archivo, la lista repetiría el encabezado del diff.
+        let single = d.files.len() == 1 && !s.history.incoming;
+        if !single {
+            Panel::top(egui::Id::unique(("archivos", d.files.len().min(7))))
             .resizable(d.files.len() > 6)
             .default_size(want)
             .size_range(36.0..=420.0)
             .frame(Frame::new().inner_margin(Margin::symmetric(0, 4)))
             .show(ui, |ui| files(s, &d, cmds, ui));
+        }
         let Some(f) = s.history.file.as_ref().and_then(|p| d.files.iter().find(|f| f.path == *p)) else {
             let r = ui.available_rect_before_wrap();
             widgets::empty(ui, r, "Sin archivos cambiados", "");
@@ -193,7 +215,7 @@ fn list(s: &mut Session, busy: bool, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
 
 fn search_box(s: &mut Session, ui: &mut Ui) {
     Frame::new().inner_margin(Margin { left: 10, right: 10, top: 10, bottom: 6 }).show(ui, |ui| {
-        let r = widgets::search(ui, Id::unique("buscar commits"), &mut s.history.query, "Buscar por mensaje, autor o SHA");
+        let r = widgets::search(ui, filter_id(), &mut s.history.query, "Buscar por mensaje, autor o SHA");
         if r.changed() {
             s.history.typed_at = Some(Instant::now());
         }
@@ -276,17 +298,8 @@ fn row(s: &Session, i: usize, graph: f32, busy: bool, cmds: &mut Vec<Cmd>, ui: &
     let x = rect.left() + 8.0 + graph;
     let right = rect.right() - 14.0;
     let (y1, y2) = (rect.top() + 15.0, rect.top() + 32.0);
-    let mut lx = x;
-    for l in c.refs.iter().take(3) {
-        let (name, color) = match l {
-            Label::Head(n) => (n, p.accent_text),
-            Label::Branch(n) => (n, p.info),
-            Label::Remote(n) => (n, p.dim),
-            Label::Tag(n) => (n, p.add),
-        };
-        lx = widgets::chip(ui, lx, y1, name, color, (right - lx).min(130.0));
-    }
-    widgets::text_at(ui, lx, y1, &c.subject, 13.0, 480.0, p.text, right - lx);
+    // El título manda: las ramas y etiquetas van en la segunda línea.
+    widgets::text_at(ui, x, y1, &c.subject, 13.0, 480.0, p.text, right - x);
     let recent = widgets::ago(c.time);
     let old = super::widgets::ago(c.time).ends_with("días") && now() - c.time > 7 * 86_400;
     let when = if old { &*c.date } else { recent.as_str() };
@@ -294,7 +307,20 @@ fn row(s: &Session, i: usize, graph: f32, busy: bool, cmds: &mut Vec<Cmd>, ui: &
     if s.history.unpushed.contains(&c.sha) {
         tx += 9.0;
         icons::draw(ui.painter(), pos2(tx + 3.0, y2), 10.0, Icon::Push, p.accent_text);
-        widgets::text_at(ui, tx + 11.0, y2, "sin enviar", 11.5, REGULAR, p.accent_text, right - tx - 11.0);
+        tx = widgets::text_at(ui, tx + 11.0, y2, "sin enviar", 11.5, REGULAR, p.accent_text, right - tx - 11.0);
+    }
+    let local = |n: &str| c.refs.iter().any(|l| matches!(l, Label::Head(b) | Label::Branch(b) if **b == *n));
+    tx += 9.0;
+    for l in &c.refs {
+        let (name, color) = match l {
+            Label::Head(n) => (n, p.accent_text),
+            Label::Branch(n) => (n, p.info),
+            // La misma rama aquí y en el remoto se nombra una vez.
+            Label::Remote(n) if n.split_once('/').is_some_and(|r| local(r.1)) => continue,
+            Label::Remote(n) => (n, p.dim),
+            Label::Tag(n) => (n, p.add),
+        };
+        tx = widgets::chip(ui, tx, y2, name, color, (right - tx).min(130.0));
     }
     if resp.clicked() {
         ui.ctx().memory_mut(|m| m.focused().map(|id| m.surrender_focus(id)));
@@ -307,11 +333,10 @@ fn row(s: &Session, i: usize, graph: f32, busy: bool, cmds: &mut Vec<Cmd>, ui: &
         if widgets::item(ui, "Copiar SHA", true) {
             cmds.push(Cmd::CopyText(sha()));
         }
-        if let Some(w) = s.web.as_ref().filter(|_| !s.history.unpushed.contains(&c.sha)) {
-            if widgets::item(ui, "Ver en la web", true) {
+        if let Some(w) = s.web.as_ref().filter(|_| !s.history.unpushed.contains(&c.sha))
+            && widgets::item(ui, "Ver en la web", true) {
                 cmds.push(Cmd::OpenUrl(format!("{w}/commit/{}", c.sha)));
             }
-        }
         widgets::separator(ui);
         if widgets::item(ui, "Nueva rama desde aquí…", !busy) {
             cmds.push(Cmd::Show(Box::new(Modal::NewBranch { name: String::new(), from: Some(sha()) })));

@@ -29,7 +29,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let p = pal(ui);
     let rect = ui.max_rect();
     drag_area(ui, rect, "arrastre");
-    let left = if app.cfg.sidebar { 12.0 } else { TRAFFIC };
+    let left = if app.side() { 12.0 } else { TRAFFIC };
     let inner = Rect::from_min_max(pos2(rect.left() + left, rect.top()), pos2(rect.right() - 12.0, rect.bottom()));
     let Some(s) = &app.session else { return };
     let cmds = &mut app.cmds;
@@ -80,7 +80,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
 /// Cómo va la consulta de fondo del repositorio abierto.
 struct Remote<'a> {
     searching: bool,
-    failed: Option<&'a super::Failed>,
+    failed: Option<&'a super::remote::Failed>,
 }
 
 /// Un solo botón que siempre propone el siguiente paso con el remoto.
@@ -131,7 +131,7 @@ fn sync(s: &Session, busy: Option<&super::Busy>, accounts: Option<&Accounts>, re
         if Btn::new(&text).icon(Icon::Push).kind(Kind::Primary).show(ui).on_hover_text(ago).clicked() {
             cmds.push(Cmd::Push { force: false });
         }
-        if widgets::icon_btn(ui, Icon::Fetch, "Buscar cambios", false).clicked() {
+        if widgets::icon_btn(ui, Icon::Fetch, "Buscar cambios (⌘R)", false).clicked() {
             cmds.push(Cmd::Fetch);
         }
     } else if Btn::new("Buscar cambios").icon(Icon::Fetch).show(ui).on_hover_text(ago).clicked() {
@@ -159,7 +159,7 @@ fn menu(s: &Session, busy: bool, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
             cmds.push(c);
         }
     };
-    row(ui, "Buscar cambios", "", has_remote && !busy, Cmd::Fetch);
+    row(ui, "Buscar cambios", "⌘R", has_remote && !busy, Cmd::Fetch);
     row(ui, "Traer", "⇧⌘L", st.published() && !busy, Cmd::Pull);
     row(ui, "Enviar", "⇧⌘P", has_remote && st.branch.is_some() && !busy, Cmd::Push { force: false });
     let force = Modal::confirm(
@@ -188,7 +188,7 @@ fn menu(s: &Session, busy: bool, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
     row(ui, "Mostrar carpeta", "", true, Cmd::Reveal(None));
     row(ui, "Abrir terminal aquí", "", true, Cmd::Terminal);
     widgets::separator(ui);
-    row(ui, "Actualizar", "⌘R", true, Cmd::Refresh);
+    row(ui, "Atajos de teclado", "⌘/", true, Cmd::Show(Box::new(Modal::Shortcuts)));
 }
 
 /// Escapa un nombre de rama para usarlo en una URL.
@@ -205,7 +205,7 @@ pub fn welcome(app: &mut App, ui: &mut Ui) {
     let p = pal(ui);
     let rect = ui.max_rect();
     drag_area(ui, Rect::from_min_size(rect.min, vec2(rect.width(), 40.0)), "arrastre");
-    if !app.cfg.sidebar && !app.cfg.repos.is_empty() {
+    if !app.side() && !app.cfg.repos.is_empty() {
         let at = Rect::from_min_size(rect.min + vec2(TRAFFIC, 11.0), vec2(26.0, 26.0));
         ui.scope_builder(UiBuilder::new().max_rect(at), |ui| {
             if widgets::icon_btn(ui, Icon::Sidebar, "Panel lateral (⌘B)", false).clicked() {

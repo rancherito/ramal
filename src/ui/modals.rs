@@ -6,6 +6,7 @@ use super::icons::Icon;
 use super::{App, Cmd, palette, platform, repolist};
 use crate::ai::Writer;
 use crate::config::{Config, Theme};
+use crate::git::refs::Stash;
 use crate::git::{GitError, ops, refs};
 use crate::git::status::FileChange;
 use crate::github::Accounts;
@@ -27,6 +28,7 @@ pub enum Modal {
     SwitchBlocked { name: String, remote: bool },
     NotARepo(PathBuf),
     ErrorDetail(GitError),
+    Shortcuts,
     Settings { name: String, email: String, editors: Vec<&'static str> },
     Alias { path: PathBuf, alias: String },
     /// Repositorios encontrados en una carpeta, y si se agregan.
@@ -40,6 +42,10 @@ pub enum Modal {
 impl Modal {
     pub fn confirm(title: &str, body: &str, action: &str, cmd: Cmd) -> Self {
         Self::Confirm { title: title.into(), body: body.into(), action: action.into(), cmd: Box::new(cmd) }
+    }
+    pub fn drop_stash(s: &Stash) -> Self {
+        let body = format!("Se perderán los cambios guardados en «{}».", s.name());
+        Self::confirm("Eliminar borrador", &body, "Eliminar borrador", Cmd::StashDrop(s.sha.clone()))
     }
     pub fn clone_new(cfg: &Config) -> Self {
         Self::Clone { url: String::new(), dir: cfg.clone_dir().display().to_string(), filter: String::new() }
@@ -60,10 +66,7 @@ impl Modal {
         Self::Publish { name, owner: me, owners, private: true }
     }
     pub fn settings(app: &App) -> Self {
-        Self::settings_from(&app.cfg, &app.identity)
-    }
-    pub fn settings_from(_: &Config, id: &(String, String)) -> Self {
-        Self::Settings { name: id.0.clone(), email: id.1.clone(), editors: platform::editors() }
+        Self::Settings { name: app.identity.0.clone(), email: app.identity.1.clone(), editors: platform::editors() }
     }
 }
 
@@ -297,6 +300,7 @@ fn content(app: &mut App, m: &mut Modal, ui: &mut Ui) -> Flow {
         }
         Modal::Found(items) => found(items, ui),
         Modal::Account => account(app, ui),
+        Modal::Shortcuts => shortcuts(ui),
         Modal::Secrets { found, writing } => secrets(found, *writing, ui),
         Modal::Publish { name, owner, owners, private } => {
             title(ui, "Publicar en GitHub");
@@ -581,6 +585,60 @@ fn clone(app: &mut App, url: &mut String, dir: &mut String, filter: &mut String,
     decide(buttons(ui, "Clonar", Kind::Primary, ok), || Cmd::Clone { url: full, dest })
 }
 
+/// Pie de un diálogo que no tiene nada que confirmar.
+fn done(ui: &mut Ui) -> Flow {
+    ui.add_space(12.0);
+    let enter = ui.input(|i| i.key_pressed(Key::Enter)) && ui.ctx().memory(|m| m.focused().is_none());
+    let row = egui::Layout::right_to_left(egui::Align::Min);
+    let hit = ui.with_layout(row, |ui| Btn::new("Listo").height(30.0).show(ui).clicked()).inner;
+    if hit || enter { Flow::Close } else { Flow::Keep }
+}
+
+fn shortcuts(ui: &mut Ui) -> Flow {
+    const LIST: [(&str, &[(&str, &str)]); 3] = [
+        ("Ir a", &[
+            ("Buscar repositorio, rama o acción", "⌘K"),
+            ("Cambiar de repositorio", "⌘T"),
+            ("Cambiar de rama", "⇧⌘B"),
+            ("Cambios, Historial, Por traer", "⌘1 ⌘2 ⌘3"),
+            ("Filtrar la lista a la vista", "⌘F"),
+            ("Mostrar u ocultar el panel lateral", "⌘B"),
+        ]),
+        ("Hacer", &[
+            ("Commit", "⌘ Intro"),
+            ("Buscar cambios", "⌘R"),
+            ("Traer", "⇧⌘L"),
+            ("Enviar", "⇧⌘P"),
+            ("Nueva rama", "⇧⌘N"),
+            ("Abrir en el editor", "⇧⌘E"),
+            ("Abrir una carpeta", "⌘O"),
+        ]),
+        ("En la lista de cambios", &[
+            ("Archivo anterior o siguiente", "↑ ↓"),
+            ("Incluir o quitar del commit", "Espacio"),
+            ("Elegir varios", "⇧ clic, ⌘ clic"),
+        ]),
+    ];
+    let p = pal(ui);
+    title(ui, "Atajos de teclado");
+    let room = (ui.ctx().content_rect().height() - 170.0).max(160.0);
+    egui::ScrollArea::vertical().max_height(room).auto_shrink([false, true]).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for (name, keys) in LIST {
+            ui.add_space(8.0);
+            ui.label(egui::text::LayoutJob::single_section(name.to_owned(), fmt(13.0, SEMIBOLD, p.text)));
+            ui.add_space(3.0);
+            for (what, key) in keys {
+                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 23.0), Sense::hover());
+                widgets::text_at(ui, r.left(), r.center().y, what, 13.0, 400.0, p.dim, r.width() - 110.0);
+                let g = widgets::galley(ui, key, 12.5, 500.0, p.text, 110.0);
+                ui.painter().galley(egui::pos2(r.right() - 6.0 - g.size().x, r.center().y - g.size().y / 2.0), g, p.text);
+            }
+        }
+    });
+    done(ui)
+}
+
 fn settings(app: &mut App, name: &mut String, email: &mut String, editors: &[&'static str], ui: &mut Ui) -> Flow {
     title(ui, "Ajustes");
     // El título y los botones quedan fijos: en una ventana baja se desplaza el resto.
@@ -651,10 +709,10 @@ fn settings(app: &mut App, name: &mut String, email: &mut String, editors: &[&'s
         }
     });
     let changed = (&*name, &*email) != (&app.identity.0, &app.identity.1);
-    let ok = !changed || (!name.trim().is_empty() && email.contains('@'));
-    match buttons(ui, if changed { "Guardar" } else { "Listo" }, Kind::Primary, ok) {
-        Some(true) if changed => Flow::Run(Cmd::SetIdentity(name.trim().into(), email.trim().into())),
-        Some(_) => Flow::Close,
-        None => Flow::Keep,
+    // Lo demás se guarda al tocarlo: solo la identidad se confirma o se cancela.
+    if !changed {
+        return done(ui);
     }
+    let ok = !name.trim().is_empty() && email.contains('@');
+    decide(buttons(ui, "Guardar", Kind::Primary, ok), || Cmd::SetIdentity(name.trim().into(), email.trim().into()))
 }

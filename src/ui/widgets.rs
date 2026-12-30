@@ -13,6 +13,7 @@ pub fn galley(ui: &Ui, text: &str, size: f32, weight: f32, color: Color32, max: 
     ui.painter().layout_job(job)
 }
 
+#[allow(clippy::too_many_arguments)]
 /// Pinta texto centrado en vertical sobre `y` y devuelve dónde termina.
 pub fn text_at(ui: &Ui, x: f32, y: f32, text: &str, size: f32, weight: f32, color: Color32, max: f32) -> f32 {
     if max < 8.0 || text.is_empty() {
@@ -24,6 +25,30 @@ pub fn text_at(ui: &Ui, x: f32, y: f32, text: &str, size: f32, weight: f32, colo
     x + w
 }
 
+/// Ruta que, si no cabe, pierde el principio: lo que la distingue está al final.
+pub fn path_galley(ui: &Ui, path: &str, size: f32, color: Color32, max: f32) -> Arc<Galley> {
+    let whole = |t: &str| galley(ui, t, size, REGULAR, color, f32::INFINITY);
+    let g = whole(path);
+    if g.size().x <= max {
+        return g;
+    }
+    let cut = path.match_indices('/').skip(1).map(|(i, _)| whole(&format!("…{}", &path[i..])));
+    cut.into_iter().find(|g| g.size().x <= max).unwrap_or_else(|| galley(ui, path, size, REGULAR, color, max))
+}
+
+/// Título de un grupo que se abre y se cierra. Devuelve dónde quedó.
+pub fn group(ui: &mut Ui, title: &str, n: usize, open: bool, height: f32) -> (Rect, Response) {
+    let p = pal(ui);
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
+    label(&resp, Role::DisclosureTriangle, title);
+    let y = rect.center().y + 2.0;
+    icons::draw(ui.painter(), pos2(rect.left() + 17.0, y), 9.0, if open { Icon::Down } else { Icon::Right }, p.faint);
+    let c = if resp.hovered() { p.text } else { p.dim };
+    let x = text_at(ui, rect.left() + 27.0, y, title, 12.0, SEMIBOLD, c, rect.width() - 80.0);
+    text_at(ui, x + 6.0, y, &n.to_string(), 11.0, REGULAR, p.faint, 40.0);
+    (rect, resp)
+}
+
 pub fn label(resp: &Response, role: Role, text: &str) {
     resp.widget_info(|| WidgetInfo::labeled(role, resp.enabled(), text));
 }
@@ -32,6 +57,8 @@ pub fn label(resp: &Response, role: Role, text: &str) {
 pub enum Kind {
     Primary,
     Normal,
+    /// Una opción encendida: se nota sin competir con la acción principal.
+    On,
     Ghost,
     Danger,
 }
@@ -79,10 +106,13 @@ impl<'a> Btn<'a> {
     pub fn show(self, ui: &mut Ui) -> Response {
         let p = pal(ui);
         let (fill, fg, line) = match self.kind {
-            Kind::Primary => (p.accent, p.on_accent, p.accent),
+            // Apagado no lleva color: un ámbar opaco parece un error, no una espera.
+            _ if !self.enabled && self.progress.is_none() => (p.raised, p.dim, p.line),
             Kind::Normal => (p.raised, p.text, p.line),
+            Kind::On => (p.select, p.accent_text, p.select),
             Kind::Ghost => (Color32::TRANSPARENT, p.dim, Color32::TRANSPARENT),
             Kind::Danger => (p.del_bg, p.del, p.del_word),
+            Kind::Primary => (p.accent, p.on_accent, p.accent),
         };
         let weight = if self.kind == Kind::Primary { SEMIBOLD } else { 500.0 };
         let icon_w = if self.icon.is_some() { 14.0 + if self.text.is_empty() { 0.0 } else { 6.0 } } else { 0.0 };
@@ -98,7 +128,7 @@ impl<'a> Btn<'a> {
         }
         let mut paint = ui.painter().clone();
         if !self.enabled {
-            paint.multiply_opacity(0.45);
+            paint.multiply_opacity(0.7);
         }
         let hot = self.enabled && (resp.hovered() || resp.has_focus());
         let down = self.enabled && resp.is_pointer_button_down_on();
@@ -183,7 +213,8 @@ pub fn segmented(ui: &mut Ui, id: &str, current: usize, items: &[(&str, Option<u
             let on = i == current;
             let mut job = LayoutJob::single_section((*t).to_owned(), theme::fmt(13.0, if on { SEMIBOLD } else { 500.0 }, if on { p.text } else { p.dim }));
             if let Some(n) = n.filter(|n| *n > 0) {
-                job.append(&n.to_string(), 7.0, theme::fmt(11.5, SEMIBOLD, if on { p.accent_text } else { p.faint }));
+                let small = theme::fmt(11.5, SEMIBOLD, if on { p.accent_text } else { p.faint });
+                job.append(&n.to_string(), 7.0, egui::TextFormat { valign: egui::Align::Center, ..small });
             }
             ui.painter().layout_job(job)
         })
@@ -235,10 +266,25 @@ pub fn search(ui: &mut Ui, id: egui::Id, text: &mut String, hint: &str) -> Respo
             .id(id)
             .hint_text(hint.to_owned())
             .desired_width(f32::INFINITY)
-            .margin(egui::Margin { left: 26, right: 8, top: 5, bottom: 5 }),
+            .margin(egui::Margin { left: 26, right: 24, top: 5, bottom: 5 }),
     );
     name_field(ui, &r, hint);
     icons::draw(ui.painter(), pos2(r.rect.left() + 13.0, r.rect.center().y), 12.0, Icon::Search, p.faint);
+    if text.is_empty() {
+        return r;
+    }
+    let at = Rect::from_center_size(pos2(r.rect.right() - 13.0, r.rect.center().y), vec2(20.0, 20.0));
+    let clear = ui.interact(at, id.with("borrar"), Sense::click());
+    label(&clear, Role::Button, "Borrar el filtro");
+    icons::draw(ui.painter(), at.center(), 11.0, Icon::Close, if clear.hovered() { p.text } else { p.faint });
+    // Escape suelta el campo; con algo escrito, además lo borra.
+    let esc = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
+    if clear.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() || esc {
+        text.clear();
+        let mut r = r;
+        r.mark_changed();
+        return r;
+    }
     r
 }
 

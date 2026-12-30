@@ -204,7 +204,7 @@ pub fn text(v: &[u8], name: &str) -> Option<String> {
         b'"' => Some(r.blob()?.iter().map(|&b| char::from(b)).collect()),
         b'c' => {
             let b = r.blob()?;
-            Some(String::from_utf16_lossy(&b.chunks_exact(2).map(|c| le(c) as u16).collect::<Vec<_>>()))
+            Some(String::from_utf16_lossy(&b.as_chunks::<2>().0.iter().map(|c| le(c) as u16).collect::<Vec<_>>()))
         }
         _ => None,
     }

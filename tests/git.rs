@@ -593,3 +593,41 @@ fn intraline() {
     assert_eq!(diff::changed_span("ñá", "ñé"), Some(2..4));
     assert_eq!(diff::changed_span("abc", "xyz"), None);
 }
+
+#[test]
+fn a_draft_can_be_seen_with_its_new_files() {
+    let t = T::with(&[("a.txt", "uno\n")]);
+    t.put("a.txt", "dos\n");
+    t.put("nuevo.txt", "hola\n");
+    ops::stash_push(t.root(), "a medias").unwrap();
+    let st = Refs::load(t.root()).unwrap().stashes.remove(0);
+    assert_eq!(st.name(), "a medias");
+
+    let d = history::stash_detail(t.root(), &st.sha).unwrap();
+    let names: Vec<&str> = d.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(names, ["a.txt", "nuevo.txt"]);
+    let text = |p: &str| {
+        let (from, to) = d.between(p);
+        diff::commit(t.root(), from, &to, p, None, Options::default()).unwrap().patch()
+    };
+    assert!(text("a.txt").contains("-uno\n+dos\n") && text("nuevo.txt").contains("+hola\n"));
+    // Verlo no lo recupera.
+    assert!(status::load(&t.repo).unwrap().files.is_empty());
+}
+
+#[test]
+fn a_merge_says_what_is_left() {
+    let t = T::with(&[("a.txt", "base\n")]);
+    ops::create_branch(t.root(), "otra", None).unwrap();
+    t.put("a.txt", "otra\n");
+    cmd::write(t.root(), &["commit", "-qam", "otra"]).unwrap();
+    ops::switch(t.root(), "main", false).unwrap();
+    t.put("a.txt", "main\n");
+    cmd::write(t.root(), &["commit", "-qam", "main"]).unwrap();
+    assert!(ops::merge(t.root(), "otra").is_err());
+    assert_eq!(status::load(&t.repo).unwrap().unresolved, ["a.txt"]);
+    // Editado a mano: git aún lo da por conflicto, pero ya no falta nada.
+    t.put("a.txt", "las dos\n");
+    let st = status::load(&t.repo).unwrap();
+    assert!(st.conflicts() == 1 && st.unresolved.is_empty());
+}

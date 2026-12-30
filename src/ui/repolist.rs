@@ -1,6 +1,6 @@
 //! Lista de repositorios del panel lateral: todos a la vista, con su estado.
 
-use super::icons::{self, Icon};
+use super::icons::Icon;
 use super::modals::Modal;
 use super::palette::tilde;
 use super::theme::{REGULAR, SEMIBOLD, pal};
@@ -13,10 +13,32 @@ use std::collections::BTreeMap;
 const ROW: f32 = 27.0;
 const RECENT: usize = 5;
 
+/// Un dueño con más que esto se reparte por el comienzo del nombre.
+const MANY: usize = 12;
+
 enum Row {
-    Group { key: String, title: String, n: usize, open: bool },
-    /// Posición en la lista de la configuración. `own` si está en un grupo con dueño.
-    Repo(usize),
+    /// `pending`: cuántos esperan algo, para verlo también con el grupo cerrado.
+    Group { key: String, title: String, n: usize, open: bool, pending: usize },
+    /// Posición en la lista de la configuración, y si el grupo ya dice el comienzo del nombre.
+    Repo(usize, bool),
+}
+
+/// «web - docs» → («web», «docs»).
+fn prefix(name: &str) -> Option<(&str, &str)> {
+    name.split_once(" - ").map(|(a, b)| (a.trim(), b.trim())).filter(|(a, b)| !a.is_empty() && !b.is_empty())
+}
+
+/// Separa por el comienzo del nombre los que comparten uno; el resto queda junto.
+fn by_prefix(names: &[(usize, String)]) -> (Vec<(String, Vec<usize>)>, Vec<usize>) {
+    let mut found: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, n) in names {
+        if let Some((a, _)) = prefix(n) {
+            found.entry(a.to_owned()).or_default().push(*i);
+        }
+    }
+    found.retain(|_, v| v.len() > 2);
+    let rest = names.iter().filter(|(i, _)| !found.values().any(|v| v.contains(i))).map(|x| x.0).collect();
+    (found.into_iter().collect(), rest)
 }
 
 fn matches(app: &App, i: usize, q: &str) -> bool {
@@ -38,24 +60,25 @@ fn rows(app: &App) -> Vec<Row> {
     if !q.is_empty() || app.only_pending {
         return (0..repos.len())
             .filter(|&i| matches(app, i, &q) && (!app.only_pending || pending(app, i)))
-            .map(Row::Repo)
+            .map(|i| Row::Repo(i, false))
             .collect();
     }
     let mut v = Vec::with_capacity(repos.len() + 8);
-    let mut group = |key: &str, title: &str, items: Vec<usize>| {
+    let mut group = |key: &str, title: &str, items: Vec<usize>, short: bool| {
         if !items.is_empty() {
             let open = !app.cfg.closed_groups.iter().any(|g| g == key);
-            v.push(Row::Group { key: key.into(), title: title.into(), n: items.len(), open });
+            let pending = items.iter().filter(|&&i| pending(app, i)).count();
+            v.push(Row::Group { key: key.into(), title: title.into(), n: items.len(), open, pending });
             if open {
-                v.extend(items.into_iter().map(Row::Repo));
+                v.extend(items.into_iter().map(|i| Row::Repo(i, short)));
             }
         }
     };
-    group("*fijados", "Fijados", (0..repos.len()).filter(|&i| repos[i].pinned).collect());
+    group("*fijados", "Fijados", (0..repos.len()).filter(|&i| repos[i].pinned).collect(), false);
     // Con pocos repositorios todo está a la vista y «Recientes» solo repetiría.
-    if repos.len() > 12 {
+    if repos.len() > MANY {
         let recent = app.cfg.recent.iter().filter_map(|p| repos.iter().position(|r| r.path == *p));
-        group("*recientes", "Recientes", recent.filter(|&i| !repos[i].pinned).take(RECENT).collect());
+        group("*recientes", "Recientes", recent.filter(|&i| !repos[i].pinned).take(RECENT).collect(), false);
     }
     let mut owners: BTreeMap<String, (String, Vec<usize>)> = BTreeMap::new();
     for (i, r) in repos.iter().enumerate() {
@@ -65,14 +88,27 @@ fn rows(app: &App) -> Vec<Row> {
         owners.entry(key).or_insert_with(|| (owner.unwrap_or("Sin remoto".into()), Vec::new())).1.push(i);
     }
     for (key, (title, items)) in owners {
-        group(&key, &title, items);
+        if items.len() <= MANY {
+            group(&key, &title, items, false);
+            continue;
+        }
+        let names: Vec<(usize, String)> = items.into_iter().map(|i| (i, repos[i].label())).collect();
+        let (parts, rest) = by_prefix(&names);
+        for (name, items) in parts {
+            group(&format!("{key}/{name}"), &name, items, true);
+        }
+        group(&key, &title, rest, false);
     }
     v
 }
 
+pub fn filter_id() -> Id {
+    Id::unique("filtro de repositorios")
+}
+
 pub fn show(app: &mut App, ui: &mut Ui) {
     let p = pal(ui);
-    let id = Id::unique("filtro de repositorios");
+    let id = filter_id();
     egui::Frame::new().inner_margin(egui::Margin { left: 8, right: 8, top: 0, bottom: 4 }).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -82,7 +118,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 let r = widgets::search(ui, id, &mut app.repo_filter, "Filtrar repositorios");
                 if r.lost_focus()
                     && ui.input(|i| i.key_pressed(Key::Enter))
-                    && let Some(i) = rows(app).iter().find_map(|r| if let Row::Repo(i) = r { Some(*i) } else { None })
+                    && let Some(i) = rows(app).iter().find_map(|r| if let Row::Repo(i, _) = r { Some(*i) } else { None })
                 {
                     app.cmds.push(Cmd::Open(app.cfg.repos[i].path.clone()));
                 }
@@ -127,8 +163,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         for (n, row) in rows[range.clone()].iter().enumerate() {
             // Un repositorio puede salir en Recientes y en su grupo: el id lleva la fila.
             ui.push_id(range.start + n, |ui| match row {
-                Row::Group { key, title, n, open } => group(app, key, title, *n, *open, ui),
-                Row::Repo(i) => repo(app, *i, ui),
+                Row::Group { key, title, n, open, pending } => group(app, key, title, *n, *open, *pending, ui),
+                Row::Repo(i, short) => repo(app, *i, *short, ui),
             });
         }
     });
@@ -153,15 +189,15 @@ pub fn add_menu(app: &mut App, ui: &mut Ui) {
     }
 }
 
-fn group(app: &mut App, key: &str, title: &str, n: usize, open: bool, ui: &mut Ui) {
-    let p = pal(ui);
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
-    widgets::label(&resp, Role::DisclosureTriangle, title);
-    let y = rect.center().y + 2.0;
-    icons::draw(ui.painter(), pos2(rect.left() + 17.0, y), 9.0, if open { Icon::Down } else { Icon::Right }, p.faint);
-    let c = if resp.hovered() { p.text } else { p.dim };
-    let x = widgets::text_at(ui, rect.left() + 27.0, y, title, 12.0, SEMIBOLD, c, rect.width() - 80.0);
-    widgets::text_at(ui, x + 6.0, y, &n.to_string(), 11.0, REGULAR, p.faint, 40.0);
+fn group(app: &mut App, key: &str, title: &str, n: usize, open: bool, pending: usize, ui: &mut Ui) {
+    let (rect, resp) = widgets::group(ui, title, n, open, ROW);
+    if !open && pending > 0 {
+        let p = pal(ui);
+        let g = widgets::galley(ui, &pending.to_string(), 11.0, SEMIBOLD, p.info, 40.0);
+        let at = pos2(rect.right() - 17.0 - g.size().x, rect.center().y + 2.0);
+        ui.painter().circle_filled(at - vec2(6.0, 0.0), 2.5, p.info);
+        ui.painter().galley(at - vec2(0.0, g.size().y / 2.0), g, p.info);
+    }
     if resp.clicked() {
         if open {
             app.cfg.closed_groups.push(key.to_owned());
@@ -172,7 +208,7 @@ fn group(app: &mut App, key: &str, title: &str, n: usize, open: bool, ui: &mut U
     }
 }
 
-fn describe(s: &Summary) -> String {
+pub fn describe(s: &Summary) -> String {
     if s.missing {
         return "La carpeta ya no existe".into();
     }
@@ -189,7 +225,7 @@ fn describe(s: &Summary) -> String {
     if v.is_empty() { "Sin pendientes".into() } else { v.join(", ") }
 }
 
-fn repo(app: &mut App, i: usize, ui: &mut Ui) {
+fn repo(app: &mut App, i: usize, short: bool, ui: &mut Ui) {
     let p = pal(ui);
     let r = &app.cfg.repos[i];
     let known = app.repos.get(&r.path);
@@ -239,7 +275,8 @@ fn repo(app: &mut App, i: usize, ui: &mut Ui) {
     }
     let color = if missing { p.faint } else if current { p.text } else { p.dim };
     let x = r2.left() + 19.0;
-    let end = widgets::text_at(ui, x, y, &name, 13.0, if current { SEMIBOLD } else { REGULAR }, color, right - x);
+    let shown = prefix(&name).filter(|_| short).map_or(name.as_str(), |x| x.1);
+    let end = widgets::text_at(ui, x, y, shown, 13.0, if current { SEMIBOLD } else { REGULAR }, color, right - x);
     // Un submódulo sin alias puede llamarse igual que otro: se dice de quién es.
     let note = match (missing, &r.alias, known.and_then(|k| k.meta.parent.as_deref())) {
         (true, ..) => Some("no está"),
@@ -331,4 +368,19 @@ pub fn avatar(ui: &Ui, c: egui::Pos2, radius: f32, login: &str) {
     ui.painter().circle_filled(c, radius, color.gamma_multiply(0.28));
     let t = login.chars().next().unwrap_or('?').to_uppercase().to_string();
     ui.painter().text(c, egui::Align2::CENTER_CENTER, t, egui::FontId::proportional(radius * 1.15), color);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn groups_by_the_start_of_the_name() {
+        let names = ["web - a", "app", "web - b", "api - x", "web - c", " - z", "web -d"];
+        let names: Vec<_> = names.iter().enumerate().map(|(i, n)| (i, n.to_string())).collect();
+        let (parts, rest) = by_prefix(&names);
+        assert_eq!(parts, [("web".to_owned(), vec![0, 2, 4])]);
+        assert_eq!(rest, [1, 3, 5, 6], "con uno o dos no vale la pena un grupo");
+        assert_eq!(prefix("web - docs - api"), Some(("web", "docs - api")));
+    }
 }

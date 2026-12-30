@@ -99,6 +99,7 @@ github.com. Ramal no ve la contraseña ni guarda el token.
 - `src/ai.rs`: mensaje de commit escrito por Claude Code o Codex. Usa la cuenta que ya tengan, sin herramientas ni los ajustes de la terminal, y no envía nada si hay credenciales.
 - `src/ui/logo.rs`: la marca, con las mismas formas que `scripts/icon.py`.
 - `src/ui/splash.rs`: animación al abrir, con el mesh de Suite portado a OpenGL.
+- `src/ui/remote.rs`: cuándo y cómo se consulta el remoto desde la app.
 - `src/ui/`: interfaz con egui. Listas y diffs dibujan solo lo visible.
 - `src/highlight.rs`: colores de sintaxis, sin gramáticas en memoria.
 

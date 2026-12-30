@@ -3,7 +3,7 @@
 use super::icons::{self, Icon};
 use super::modals::Modal;
 use super::palette::{Scope, tilde};
-use super::session::Session;
+use super::session::{Session, Tab};
 use super::theme::{REGULAR, SEMIBOLD, pal};
 use super::topbar::drag_area;
 use super::{App, Cmd, logo, repolist, widgets};
@@ -97,7 +97,8 @@ fn card(app: &mut App, r: Rect, ui: &mut Ui) {
     let max = r.width() - 67.0;
     widgets::text_at(ui, r.left() + 41.0, r.top() + 16.0, &s.name, 13.5, SEMIBOLD, p.text, max);
     let parent = s.info.root.parent().map(tilde).unwrap_or_default();
-    widgets::text_at(ui, r.left() + 41.0, r.top() + 32.0, &parent, 11.0, REGULAR, p.faint, max);
+    let g = widgets::path_galley(ui, &parent, 11.0, p.faint, max);
+    ui.painter().galley(pos2(r.left() + 41.0, r.top() + 32.0 - g.size().y / 2.0), g, p.faint);
     icons::draw(ui.painter(), pos2(r.right() - 15.0, r.center().y), 11.0, Icon::Down, p.faint);
     if resp.on_hover_text("Cambiar de repositorio (⌘T)").clicked() {
         cmds.push(Cmd::Palette(Scope::Repos));
@@ -123,14 +124,9 @@ fn branches(s: &mut Session, busy: bool, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
 
 fn section(s: &mut Session, k: usize, name: &str, n: usize, busy: bool, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
     let p = pal(ui);
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
-    widgets::label(&resp, Role::DisclosureTriangle, name);
-    let y = rect.center().y + 2.0;
     let open = s.open_sections[k];
-    let c = if resp.hovered() { p.text } else { p.dim };
-    icons::draw(ui.painter(), pos2(rect.left() + 17.0, y), 9.0, if open { Icon::Down } else { Icon::Right }, p.faint);
-    let x = widgets::text_at(ui, rect.left() + 27.0, y, name, 12.0, SEMIBOLD, c, rect.width() - 80.0);
-    widgets::text_at(ui, x + 6.0, y, &n.to_string(), 11.0, REGULAR, p.faint, 40.0);
+    let (rect, resp) = widgets::group(ui, name, n, open, ROW);
+    let y = rect.center().y + 2.0;
     if k == 0 && !busy {
         let r = Rect::from_center_size(pos2(rect.right() - 20.0, y), vec2(22.0, 22.0));
         let plus = ui.interact(r, ui.scope_id().with("nueva rama"), Sense::click());
@@ -183,6 +179,18 @@ fn branch(s: &Session, i: usize, busy: bool, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
         ui.painter().galley(pos2(right, y - g.size().y / 2.0), g, p.accent_text);
         right -= 6.0;
     }
+    let over = !current && !busy && ui.rect_contains_pointer(r) && !ui.ctx().memory(|m| m.top_modal_layer().is_some());
+    let mut go = false;
+    if over {
+        let at = Rect::from_center_size(pos2(r.right() - 34.0, y), vec2(60.0, 20.0));
+        let b = ui.interact(at, resp.id.with("cambiar"), Sense::click());
+        widgets::label(&b, Role::Button, "Cambiar a esta rama");
+        ui.painter().rect_filled(at, 5.0, if b.hovered() { p.select } else { p.raised });
+        let c = if b.hovered() { p.accent_text } else { p.text };
+        ui.painter().text(at.center(), egui::Align2::CENTER_CENTER, "Cambiar", egui::FontId::proportional(11.5), c);
+        right = at.left() - 4.0;
+        go = b.clicked();
+    }
     let color = if current { p.text } else { p.dim };
     let x = r.left() + 27.0;
     widgets::text_at(ui, x, y, &b.name, 13.0, if current { SEMIBOLD } else { REGULAR }, color, right - x);
@@ -192,7 +200,7 @@ fn branch(s: &Session, i: usize, busy: bool, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
     };
     let resp = resp.on_hover_text(tip);
     let switch = || Cmd::Switch { name: b.name.clone(), remote: b.remote };
-    if resp.double_clicked() && !current && !busy {
+    if go || resp.double_clicked() && !current && !busy {
         cmds.push(switch());
     }
     resp.context_menu(|ui| {
@@ -231,9 +239,8 @@ fn branch(s: &Session, i: usize, busy: bool, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
 fn stash(s: &Session, i: usize, busy: bool, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
     let p = pal(ui);
     let st = &s.refs.stashes[i];
-    let (r, resp) = base(ui, false);
-    // «On main: mensaje» → «mensaje».
-    let name = st.message.split_once(": ").map_or(st.message.as_str(), |x| x.1);
+    let (r, resp) = base(ui, s.history.selected.as_ref() == Some(&st.sha) && s.tab == Tab::History);
+    let name = st.name();
     widgets::label(&resp, Role::Button, &format!("Borrador {name}"));
     let y = r.center().y;
     icons::draw(ui.painter(), pos2(r.left() + 14.0, y), 12.0, Icon::Stash, p.faint);
@@ -244,16 +251,11 @@ fn stash(s: &Session, i: usize, busy: bool, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
             cmds.push(Cmd::StashPop(st.sha.clone()));
         }
         if widgets::danger_item(ui, "Eliminar…", !busy) {
-            cmds.push(Cmd::Show(Box::new(Modal::confirm(
-                "Eliminar borrador",
-                &format!("Se perderán los cambios guardados en «{name}»."),
-                "Eliminar borrador",
-                Cmd::StashDrop(st.sha.clone()),
-            ))));
+            cmds.push(Cmd::Show(Box::new(Modal::drop_stash(st))));
         }
     });
-    if resp.double_clicked() && !busy {
-        cmds.push(Cmd::StashPop(st.sha.clone()));
+    if resp.clicked() {
+        cmds.push(Cmd::ShowStash(st.sha.clone()));
     }
 }
 

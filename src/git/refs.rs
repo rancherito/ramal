@@ -23,6 +23,13 @@ pub struct Stash {
     pub time: i64,
 }
 
+impl Stash {
+    /// «On main: mensaje» → «mensaje».
+    pub fn name(&self) -> &str {
+        self.message.split_once(": ").map_or(self.message.as_str(), |x| x.1)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Remote {
     pub name: String,

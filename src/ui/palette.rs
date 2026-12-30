@@ -3,11 +3,12 @@
 use super::icons::{self, Icon};
 use super::modals::Modal;
 use super::session::Tab;
-use super::theme::{REGULAR, pal};
+use super::theme::{SEMIBOLD, pal};
 use super::widgets;
 use super::{App, Cmd};
+use crate::repos::Summary;
 use egui::{Align2, Frame, Id, Key, Margin, Role, Sense, Stroke, pos2, vec2};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Scope {
@@ -20,6 +21,10 @@ struct Entry {
     icon: Icon,
     text: String,
     hint: String,
+    /// Otra forma de encontrarlo, que no se muestra: el nombre de la carpeta.
+    also: String,
+    /// Lo que tiene pendiente un repositorio.
+    mark: String,
     cmd: Cmd,
 }
 
@@ -38,67 +43,98 @@ pub fn tilde(p: &Path) -> String {
 
 impl State {
     pub fn new(app: &App, scope: Scope) -> Self {
-        let mut e = Vec::new();
-        let mut add = |icon, text: String, hint: String, cmd| e.push(Entry { icon, text, hint, cmd });
         let show = |m: Modal| Cmd::Show(Box::new(m));
-        if let Some(s) = app.session.as_ref().filter(|_| scope != Scope::Repos) {
-            for b in s.refs.branches.iter().filter(|b| !b.remote) {
-                if s.status.branch.as_deref() != Some(&b.name) {
-                    let c = Cmd::Switch { name: b.name.clone(), remote: false };
-                    add(Icon::Branch, b.name.clone(), widgets::ago(b.time), c);
-                }
+        let entry = |icon, text: String, hint: String, cmd| Entry { icon, text, hint, also: String::new(), mark: String::new(), cmd };
+        let act = |icon, text: &str, keys: &str, cmd| entry(icon, text.to_owned(), keys.to_owned(), cmd);
+
+        let mut branches = Vec::new();
+        let mut actions = Vec::new();
+        if let Some(s) = &app.session {
+            for b in s.refs.branches.iter().filter(|b| !b.remote && s.status.branch.as_deref() != Some(&b.name)) {
+                let c = Cmd::Switch { name: b.name.clone(), remote: false };
+                branches.push(entry(Icon::Branch, b.name.clone(), widgets::ago(b.time), c));
             }
             for b in s.refs.remote_only.iter().map(|&i| &s.refs.branches[i]) {
                 let c = Cmd::Switch { name: b.name.clone(), remote: true };
-                add(Icon::Branch, b.name.clone(), format!("remota, {}", widgets::ago(b.time)), c);
+                branches.push(entry(Icon::Branch, b.name.clone(), format!("remota, {}", widgets::ago(b.time)), c));
             }
-            add(Icon::Plus, "Nueva rama…".into(), "⇧⌘N".into(), show(Modal::NewBranch { name: String::new(), from: None }));
+            branches.push(act(Icon::Plus, "Nueva rama…", "⇧⌘N", show(Modal::NewBranch { name: String::new(), from: None })));
+            actions.extend([
+                act(Icon::Unified, "Ver cambios", "⌘1", Cmd::Tab(Tab::Changes)),
+                act(Icon::Unified, "Ver historial", "⌘2", Cmd::Tab(Tab::History)),
+                act(Icon::Pull, "Ver lo que está por traer", "⌘3", Cmd::Tab(Tab::Incoming)),
+                act(Icon::Fetch, "Buscar cambios", "⌘R", Cmd::Fetch),
+                act(Icon::Pull, "Traer", "⇧⌘L", Cmd::Pull),
+                act(Icon::Push, "Enviar", "⇧⌘P", Cmd::Push { force: false }),
+                act(Icon::Stash, "Guardar todo en borrador…", "", show(Modal::Stash { name: String::new(), files: Vec::new() })),
+                act(Icon::Folder, "Abrir en el editor", "⇧⌘E", Cmd::OpenEditor(None)),
+                act(Icon::Folder, "Abrir terminal aquí", "", Cmd::Terminal),
+            ]);
         }
-        if scope != Scope::Branches {
-            for r in &app.cfg.repos {
-                if app.session.as_ref().is_none_or(|s| s.info.root != r.path) {
-                    let hint = r.path.parent().map(tilde).unwrap_or_default();
-                    add(Icon::Folder, r.label(), hint, Cmd::Open(r.path.clone()));
-                }
-            }
-            add(Icon::Folder, "Abrir carpeta…".into(), "⌘O".into(), Cmd::PickFolder);
-            add(Icon::Pull, "Clonar repositorio…".into(), String::new(), show(Modal::clone_new(&app.cfg)));
-            add(Icon::Plus, "Crear repositorio…".into(), String::new(), show(Modal::init_new(&app.cfg)));
+        let mut more = vec![
+            act(Icon::Folder, "Abrir carpeta…", "⌘O", Cmd::PickFolder),
+            act(Icon::Pull, "Clonar repositorio…", "", show(Modal::clone_new(&app.cfg))),
+            act(Icon::Plus, "Crear repositorio…", "", show(Modal::init_new(&app.cfg))),
+        ];
+        actions.push(act(Icon::Fetch, "Buscar cambios en todos los repositorios", "", Cmd::FetchAll));
+        actions.push(act(Icon::Folder, "Buscar repositorios en una carpeta…", "", Cmd::ScanFolder));
+        if app.desktop {
+            actions.push(act(Icon::Folder, "Importar repositorios de GitHub Desktop", "", Cmd::ImportDesktop));
         }
-        if scope == Scope::All {
-            add(Icon::Fetch, "Buscar cambios en todos los repositorios".into(), String::new(), Cmd::FetchAll);
-            if app.desktop {
-                add(Icon::Folder, "Importar repositorios de GitHub Desktop".into(), String::new(), Cmd::ImportDesktop);
+        actions.push(act(Icon::User, "Cuenta de GitHub", "", show(Modal::Account)));
+        actions.push(act(Icon::Gear, "Ajustes", "⌘,", show(Modal::settings(app))));
+        actions.push(act(Icon::More, "Atajos de teclado", "⌘/", show(Modal::Shortcuts)));
+
+        // Los que se abrieron hace poco, primero: casi siempre se vuelve a uno de ellos.
+        let here = app.session.as_ref().map(|s| &s.info.root);
+        let when = |p: &PathBuf| app.cfg.recent.iter().position(|r| r == p).unwrap_or(usize::MAX);
+        let mut list: Vec<_> = app.cfg.repos.iter().filter(|r| Some(&r.path) != here).collect();
+        list.sort_by_key(|r| when(&r.path));
+        let recent = list.iter().take_while(|r| when(&r.path) != usize::MAX).count();
+        let mut repos: Vec<Entry> = list
+            .into_iter()
+            .map(|r| Entry {
+                also: crate::git::status::name_of(&r.path),
+                mark: app.repos.get(&r.path).and_then(|k| k.summary.as_ref()).map(mark).unwrap_or_default(),
+                ..entry(Icon::Folder, r.label(), r.path.parent().map(tilde).unwrap_or_default(), Cmd::Open(r.path.clone()))
+            })
+            .collect();
+
+        let entries = match scope {
+            Scope::Branches => branches,
+            Scope::Repos => {
+                repos.append(&mut more);
+                repos
             }
-            add(Icon::Folder, "Buscar repositorios en una carpeta…".into(), String::new(), Cmd::ScanFolder);
-            add(Icon::User, "Cuenta de GitHub".into(), String::new(), show(Modal::Account));
-            if app.session.is_some() {
-                add(Icon::Unified, "Ver cambios".into(), "⌘1".into(), Cmd::Tab(Tab::Changes));
-                add(Icon::Unified, "Ver historial".into(), "⌘2".into(), Cmd::Tab(Tab::History));
-                add(Icon::Pull, "Ver lo que está por traer".into(), "⌘3".into(), Cmd::Tab(Tab::Incoming));
-                add(Icon::Fetch, "Buscar cambios".into(), String::new(), Cmd::Fetch);
-                add(Icon::Pull, "Traer".into(), "⇧⌘L".into(), Cmd::Pull);
-                add(Icon::Push, "Enviar".into(), "⇧⌘P".into(), Cmd::Push { force: false });
-                add(Icon::Stash, "Guardar todo en borrador…".into(), String::new(), show(Modal::Stash { name: String::new(), files: Vec::new() }));
-                add(Icon::Folder, "Abrir en el editor".into(), "⇧⌘E".into(), Cmd::OpenEditor(None));
-                add(Icon::Folder, "Abrir terminal aquí".into(), String::new(), Cmd::Terminal);
+            Scope::All => {
+                let old = repos.split_off(recent.min(4));
+                repos.into_iter().chain(actions).chain(branches).chain(more).chain(old).collect()
             }
-            add(Icon::More, "Ajustes".into(), "⌘,".into(), show(Modal::settings(app)));
-        }
-        Self { scope, query: String::new(), entries: e, cursor: 0, fresh: true }
+        };
+        Self { scope, query: String::new(), entries, cursor: 0, fresh: true }
     }
 
     fn matches(&self) -> Vec<usize> {
         let q = self.query.trim().to_lowercase();
+        if q.is_empty() {
+            return (0..self.entries.len()).collect();
+        }
         let mut v: Vec<(i32, usize)> = self
             .entries
             .iter()
             .enumerate()
-            .filter_map(|(i, e)| score(&q, &e.text.to_lowercase()).map(|s| (-s, i)))
+            .filter_map(|(i, e)| score(&q, &e.text.to_lowercase()).max(score(&q, &e.also.to_lowercase())).map(|s| (-s, i)))
             .collect();
         v.sort();
         v.into_iter().map(|x| x.1).collect()
     }
+}
+
+/// «● 7 ↓1 ↑2»: cambios, por traer y por enviar.
+fn mark(s: &Summary) -> String {
+    let part = |sign: &str, n: usize| if n > 0 { format!("{sign}{n} ") } else { String::new() };
+    let t = part("● ", s.changes) + &part("↓", s.behind as usize) + &part("↑", s.ahead as usize);
+    t.trim_end().to_owned()
 }
 
 /// Coincidencia por letras en orden; premia inicio, palabra y letras seguidas.
@@ -181,8 +217,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 let y = rect.center().y;
                 icons::draw(ui.painter(), pos2(rect.left() + 16.0, y), 13.0, e.icon, p.dim);
                 let x = rect.left() + 32.0;
-                let end = widgets::text_at(ui, x, y, &e.text, 13.0, 460.0, p.text, rect.width() - 60.0);
-                let g = widgets::galley(ui, &e.hint, 11.5, REGULAR, p.faint, rect.right() - end - 24.0);
+                let mut end = widgets::text_at(ui, x, y, &e.text, 13.0, 460.0, p.text, rect.width() - 60.0);
+                if !e.mark.is_empty() {
+                    end = widgets::text_at(ui, end + 10.0, y, &e.mark, 11.0, SEMIBOLD, p.info, 120.0);
+                }
+                let g = widgets::path_galley(ui, &e.hint, 11.5, p.faint, rect.right() - end - 24.0);
                 ui.painter().galley(pos2(rect.right() - 10.0 - g.size().x, y - g.size().y / 2.0), g, p.faint);
                 if resp.clicked() {
                     run = Some(found[k]);

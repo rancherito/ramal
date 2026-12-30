@@ -3,7 +3,7 @@
 use super::diffview::DiffEvent;
 use super::icons::{self, Icon};
 use super::modals::Modal;
-use super::session::{DiffPane, Session, divisible, includable};
+use super::session::{DiffPane, Session, Tab, divisible, includable};
 use super::theme::{Palette, REGULAR, SEMIBOLD, pal};
 use super::widgets::{self, Btn, Kind, Tri};
 use super::{App, Cmd, pending_text};
@@ -11,6 +11,7 @@ use crate::ai::Writer;
 use crate::git::diff::Options;
 use crate::git::ops::Side;
 use crate::git::status::{FileChange, FileKind};
+use crate::github::Accounts;
 use egui::{CentralPanel, Color32, Frame, Id, Key, Margin, Panel, Rect, Role, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 
 const ROW: f32 = 27.0;
@@ -18,6 +19,23 @@ const ROW: f32 = 27.0;
 pub fn can_commit(s: &Session, busy: bool) -> bool {
     let ready = !busy && s.loaded && s.status.pending.is_none() && s.writing.is_none();
     ready && !s.draft.summary.trim().is_empty() && (s.included() > 0 || (s.draft.amend && s.status.head.is_some()))
+}
+
+pub fn filter_id() -> Id {
+    Id::unique("filtro de cambios")
+}
+
+/// Por qué el botón de commit está apagado.
+fn missing(s: &Session) -> &'static str {
+    if s.writing.is_some() {
+        "Espera a que termine de escribirse el mensaje"
+    } else if s.included() == 0 && !s.draft.amend {
+        "Marca al menos un archivo"
+    } else if s.draft.summary.trim().is_empty() {
+        "Escribe un resumen"
+    } else {
+        "Espera a que termine lo que está en curso"
+    }
 }
 
 pub fn can_write(s: &Session) -> bool {
@@ -41,6 +59,12 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let split = &mut app.cfg.split_diff;
     let Some(s) = &mut app.session else { return };
     let cmds = &mut app.cmds;
+    // Sin nada que guardar no hace falta la columna: queda qué hacer ahora.
+    if s.loaded && s.status.files.is_empty() && s.status.pending.is_none() && !s.draft.amend && s.draft.is_empty() {
+        let accounts = app.accounts.as_ref();
+        CentralPanel::default().frame(Frame::new().fill(p.panel)).show(ui, |ui| resting(s, accounts, busy, cmds, ui));
+        return;
+    }
     Panel::left("lista de cambios")
         .resizable(true)
         .default_size(320.0)
@@ -51,11 +75,13 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 Panel::top("en curso")
                     .frame(Frame::new().fill(p.select).inner_margin(Margin::symmetric(12, 9)))
                     .show(ui, |ui| {
-                        let n = s.status.conflicts();
-                        ui.label(egui::RichText::new(pending_text(op, n)).color(p.accent_text));
+                        let left = &s.status.unresolved;
+                        ui.add(egui::Label::new(egui::RichText::new(pending_text(op, left.len())).color(p.accent_text)).wrap());
                         ui.horizontal(|ui| {
-                            let done = Btn::new("Terminar").kind(Kind::Primary).height(26.0).enabled(!busy);
-                            if done.show(ui).clicked() {
+                            let ready = !busy && left.is_empty();
+                            let done = Btn::new("Terminar").kind(Kind::Primary).height(26.0).enabled(ready).show(ui);
+                            let done = if ready { done } else { done.on_hover_text(format!("Falta resolver:\n{}", left.join("\n"))) };
+                            if done.clicked() {
                                 cmds.push(Cmd::Continue);
                             }
                             if Btn::new("Abortar").kind(Kind::Ghost).height(26.0).enabled(!busy).show(ui).clicked() {
@@ -77,13 +103,51 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         });
     CentralPanel::default().frame(Frame::new().fill(p.panel)).show(ui, |ui| {
         let Some(f) = s.selected_file().cloned() else {
-            let r = ui.max_rect();
-            if s.loaded {
-                widgets::empty(ui, r, "Todo al día", "No hay cambios sin guardar en un commit.");
-            }
             return;
         };
         diff_side(s, &f, busy, split, &mut app.opts, cmds, ui);
+    });
+}
+
+/// Sin cambios locales: qué sigue, en vez de un panel vacío.
+fn resting(s: &Session, accounts: Option<&Accounts>, busy: bool, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
+    let st = &s.status;
+    let count = |n: u32| if n == 1 { "1 commit".to_owned() } else { format!("{n} commits") };
+    let local = s.refs.remotes.is_empty();
+    let (title, body, next) = if st.behind > 0 {
+        let b = format!("Hay {} en el remoto que aún no tienes.", count(st.behind));
+        ("Sin cambios locales", b, Some((format!("Ver {} por traer", count(st.behind)), Cmd::Tab(Tab::Incoming))))
+    } else if st.ahead > 0 {
+        let b = if st.ahead == 1 { "Tienes 1 commit sin enviar.".to_owned() } else { format!("Tienes {} sin enviar.", count(st.ahead)) };
+        ("Sin cambios locales", b, Some((format!("Enviar {}", count(st.ahead)), Cmd::Push { force: false })))
+    } else if local && st.head.is_some() {
+        let publish = Cmd::Show(Box::new(Modal::publish(&s.info.root, accounts)));
+        ("Sin cambios locales", "Este repositorio solo está en tu equipo.".to_owned(), Some(("Publicar repositorio".into(), publish)))
+    } else {
+        ("Todo al día", "No hay cambios sin guardar en un commit.".to_owned(), None)
+    };
+    let full = ui.max_rect();
+    let area = Rect::from_center_size(full.center(), vec2(240.0f32.min(full.width() - 24.0), 240.0f32.min(full.height())));
+    widgets::empty(ui, Rect::from_center_size(area.center_top() + vec2(0.0, 26.0), vec2(full.width(), 40.0)), title, &body);
+    let list = Rect::from_min_max(area.min + vec2(0.0, 62.0), area.max);
+    ui.scope_builder(UiBuilder::new().max_rect(list), |ui| {
+        ui.spacing_mut().item_spacing.y = 7.0;
+        let w = ui.available_width();
+        if let Some((text, cmd)) = next && Btn::new(&text).kind(Kind::Primary).width(w).height(30.0).enabled(!busy).show(ui).clicked() {
+            cmds.push(cmd);
+        }
+        let rest = [
+            ("Ver historial", Cmd::Tab(Tab::History)),
+            ("Abrir en el editor", Cmd::OpenEditor(None)),
+            ("Mostrar carpeta", Cmd::Reveal(None)),
+            ("Corregir el último commit", Cmd::SetAmend(true)),
+        ];
+        for (text, cmd) in rest {
+            let amend = matches!(cmd, Cmd::SetAmend(_));
+            if (!amend || st.head.is_some()) && Btn::new(text).kind(Kind::Ghost).width(w).show(ui).clicked() {
+                cmds.push(cmd);
+            }
+        }
     });
 }
 
@@ -95,10 +159,21 @@ fn visible(s: &Session) -> Vec<usize> {
 
 fn list(s: &mut Session, busy: bool, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
     let p = pal(ui);
+    if s.loaded && s.status.files.is_empty() {
+        return;
+    }
     let shown = visible(s);
-    let search_id = Id::unique("filtro de cambios");
+    // En una fusión entra todo: no hay nada que marcar.
+    let merging = s.status.pending.is_some();
     Frame::new().inner_margin(Margin { left: 10, right: 10, top: 10, bottom: 4 }).show(ui, |ui| {
-        widgets::search(ui, search_id, &mut s.changes.filter, "Filtrar archivos");
+        widgets::search(ui, filter_id(), &mut s.changes.filter, "Filtrar archivos");
+        if merging {
+            let n = s.status.files.len();
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+            let text = if n == 1 { "1 archivo".to_owned() } else { format!("{n} archivos") };
+            widgets::text_at(ui, r.left() + 4.0, r.center().y, &text, 12.0, REGULAR, p.dim, r.width());
+            return;
+        }
         let states: Vec<Tri> = shown.iter().map(|&i| s.state_of(&s.status.files[i])).collect();
         let all = if !states.is_empty() && states.iter().all(|t| *t == Tri::On) {
             Tri::On
@@ -112,7 +187,6 @@ fn list(s: &mut Session, busy: bool, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
         widgets::paint_check(ui, pos2(r.left() + 10.0, r.center().y), 15.0, all, resp.hovered());
         let (n, inc) = (s.status.files.len(), s.included());
         let text = match n {
-            0 => "Sin cambios".to_owned(),
             1 => format!("{inc} de 1 archivo"),
             _ => format!("{inc} de {n} archivos"),
         };
@@ -140,6 +214,11 @@ fn list(s: &mut Session, busy: bool, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
         }
     });
 
+    if shown.is_empty() && s.loaded {
+        let r = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 90.0));
+        widgets::empty(ui, r, "Ningún archivo coincide", "");
+        return;
+    }
     let current = s.changes.selected.as_ref().and_then(|p| shown.iter().position(|&i| s.status.files[i].path == *p));
     keys(s, &shown, current, cmds, ui);
 
@@ -184,7 +263,7 @@ fn keys(s: &mut Session, shown: &[usize], current: Option<usize>, cmds: &mut Vec
     }
     if space && let Some(c) = current {
         let f = s.status.files[shown[c]].clone();
-        if includable(&f) {
+        if includable(&f) && s.status.pending.is_none() {
             let on = s.state_of(&f) != Tri::On;
             s.set_included(std::iter::once(f.path.as_str()), on);
         }
@@ -210,8 +289,14 @@ fn row(s: &mut Session, shown: &[usize], n: usize, busy: bool, cmds: &mut Vec<Cm
     let state = s.state_of(&f);
     let cr = Rect::from_center_size(pos2(rect.left() + 20.0, y), vec2(24.0, ROW));
     let cresp = ui.interact(cr, resp.id.with("incluir"), Sense::click());
-    cresp.widget_info(|| egui::WidgetInfo::selected(Role::CheckBox, true, state != Tri::Off, format!("Incluir {}", f.path)));
-    if includable(&f) {
+    let merging = s.status.pending.is_some();
+    if merging {
+        let left = s.status.unresolved.contains(&f.path);
+        let (icon, c) = if left { (Icon::Warn, p.del) } else { (Icon::Check, p.add) };
+        icons::draw(ui.painter(), cr.center(), 13.0, icon, c);
+        widgets::label(&cresp, Role::Image, if left { "Falta resolver" } else { "Listo" });
+    } else if includable(&f) {
+        cresp.widget_info(|| egui::WidgetInfo::selected(Role::CheckBox, true, state != Tri::Off, format!("Incluir {}", f.path)));
         widgets::paint_check(ui, cr.center(), 15.0, state, cresp.hovered());
     } else {
         icons::draw(ui.painter(), cr.center(), 12.0, Icon::Folder, p.faint);
@@ -219,14 +304,17 @@ fn row(s: &mut Session, shown: &[usize], n: usize, busy: bool, cmds: &mut Vec<Cm
 
     let (dir, name) = f.path.rsplit_once('/').unwrap_or(("", &f.path));
     let bx = rect.right() - 20.0;
-    ui.painter().text(pos2(bx, y), egui::Align2::CENTER_CENTER, letter, egui::FontId::proportional(11.5), color);
+    // En una fusión, el estado del conflicto ya se ve a la izquierda.
+    if !merging || f.kind != FileKind::Conflicted {
+        ui.painter().text(pos2(bx, y), egui::Align2::CENTER_CENTER, letter, egui::FontId::proportional(11.5), color);
+    }
     let x = rect.left() + 37.0;
     let max = bx - 12.0 - x;
     let tone = if state == Tri::Off { p.dim } else { p.text };
     let end = widgets::text_at(ui, x, y, name, 13.0, 460.0, tone, max);
     widgets::text_at(ui, end + 7.0, y, dir, 11.5, REGULAR, p.faint, max - (end - x) - 7.0);
 
-    if cresp.clicked() && includable(&f) {
+    if cresp.clicked() && includable(&f) && !merging {
         // La casilla de un archivo marcado aplica a todos los marcados.
         let group: Vec<String> = if marked { s.changes.marked.iter().cloned().collect() } else { vec![f.path.clone()] };
         s.set_included(group.iter().map(String::as_str), state != Tri::On);
@@ -251,6 +339,11 @@ fn row(s: &mut Session, shown: &[usize], n: usize, busy: bool, cmds: &mut Vec<Cm
     }
     let resp = match &f.orig {
         Some(o) => resp.on_hover_text(format!("{o}\n→ {}", f.path)),
+        // Solo si no cabe: el resto del tiempo estorbaría.
+        None if resp.hovered() => {
+            let wide = |t: &str, size| widgets::galley(ui, t, size, 460.0, tone, f32::INFINITY).size().x;
+            if wide(name, 13.0) + 7.0 + wide(dir, 11.5) > max { resp.on_hover_text(&f.path) } else { resp }
+        }
         None => resp,
     };
     if resp.double_clicked() {
@@ -285,11 +378,10 @@ fn row(s: &mut Session, shown: &[usize], n: usize, busy: bool, cmds: &mut Vec<Cm
                 if widgets::item(ui, "Ignorar este archivo", !busy) {
                     cmds.push(Cmd::Ignore(format!("/{}", f.path)));
                 }
-                if let Some((_, ext)) = name.rsplit_once('.').filter(|x| !x.0.is_empty()) {
-                    if widgets::item(ui, &format!("Ignorar todos los .{ext}"), !busy) {
+                if let Some((_, ext)) = name.rsplit_once('.').filter(|x| !x.0.is_empty())
+                    && widgets::item(ui, &format!("Ignorar todos los .{ext}"), !busy) {
                         cmds.push(Cmd::Ignore(format!("*.{ext}")));
                     }
-                }
             }
         }
         widgets::separator(ui);
@@ -417,8 +509,9 @@ fn commit_box(s: &mut Session, busy: bool, ai: Option<Writer>, cmds: &mut Vec<Cm
         Some(b) if n > 0 && !s.draft.amend => format!("{what} en {b}"),
         _ => what,
     };
-    let btn = Btn::new(&text).kind(Kind::Primary).width(ui.available_width()).height(32.0).enabled(can_commit(s, busy));
-    if btn.show(ui).on_hover_text("⌘↩").clicked() {
+    let ready = can_commit(s, busy);
+    let btn = Btn::new(&text).kind(Kind::Primary).width(ui.available_width()).height(32.0).enabled(ready);
+    if btn.show(ui).on_hover_text(if ready { "⌘ Intro" } else { missing(s) }).clicked() {
         cmds.push(Cmd::Commit);
     }
 }
@@ -435,9 +528,11 @@ fn diff_side(
     let p = pal(ui);
     header(ui, &f.path, f.orig.as_deref(), Some(f.kind), &s.changes.pane, split, opts, cmds);
     if f.kind == FileKind::Conflicted {
+        let left = s.status.unresolved.contains(&f.path);
         Frame::new().fill(p.select).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.label("Las dos ramas cambiaron este archivo.");
+                ui.label(if left { "Las dos ramas cambiaron este archivo." } else { "Resuelto: quedará como se ve aquí." });
                 for (t, c) in [
                     ("Usar mi versión", Cmd::Resolve(f.path.clone(), Side::Ours)),
                     ("Usar la otra", Cmd::Resolve(f.path.clone(), Side::Theirs)),
@@ -515,28 +610,30 @@ pub fn header(
     let mut left = 0.0;
     ui.scope_builder(UiBuilder::new().max_rect(inner).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
+        // En una imagen, un video o un binario no hay líneas que acomodar.
+        let lines = pane.preview.is_none() && pane.diff.as_ref().is_none_or(|d| !d.binary);
         let (icon, tip) =
             if *split { (Icon::Unified, "Ver en una columna") } else { (Icon::Split, "Ver en dos columnas") };
-        if widgets::icon_btn(ui, icon, tip, false).clicked() {
+        if lines && widgets::icon_btn(ui, icon, tip, false).clicked() {
             *split = !*split;
             cmds.push(Cmd::SaveConfig);
         }
-        if widgets::icon_btn(ui, Icon::Expand, "Mostrar el archivo entero", opts.whole_file).clicked() {
+        if lines && widgets::icon_btn(ui, Icon::Expand, "Mostrar el archivo entero", opts.whole_file).clicked() {
             opts.whole_file = !opts.whole_file;
             cmds.push(Cmd::ReloadDiff);
         }
-        let g = Btn::new("Sin espacios").kind(if opts.ignore_space { Kind::Primary } else { Kind::Normal }).height(24.0);
+        let g = Btn::new("Ignorar espacios").kind(if opts.ignore_space { Kind::On } else { Kind::Ghost }).height(24.0);
         let tip = if opts.ignore_space {
             "Volver a mostrar los cambios de espacios. Mientras tanto no se pueden elegir líneas."
         } else {
             "Ocultar cambios que solo son de espacios"
         };
-        if g.show(ui).on_hover_text(tip).clicked() {
+        if lines && g.show(ui).on_hover_text(tip).clicked() {
             opts.ignore_space = !opts.ignore_space;
             cmds.push(Cmd::ReloadDiff);
         }
         if crate::markdown::is_markdown(path) || crate::media::is_svg(path) {
-            let b = Btn::new("Vista").kind(if opts.preview { Kind::Primary } else { Kind::Normal }).height(24.0);
+            let b = Btn::new("Vista previa").kind(if opts.preview { Kind::On } else { Kind::Ghost }).height(24.0);
             let tip = if opts.preview { "Volver al código" } else { "Ver el resultado" };
             if b.show(ui).on_hover_text(tip).clicked() {
                 opts.preview = !opts.preview;

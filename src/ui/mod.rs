@@ -9,18 +9,19 @@ pub mod modals;
 pub mod palette;
 pub mod platform;
 pub mod preview;
+pub mod remote;
 pub mod repolist;
 pub mod session;
 pub mod sidebar;
 pub mod splash;
 pub mod theme;
+pub mod toasts;
 pub mod topbar;
 pub mod widgets;
 
 use crate::ai::{self, Written};
-use crate::bulk::{self, Found, Stop};
 use crate::config::{Config, Damage, Repo, Theme};
-use crate::engine::{DiffKey, Engine, Loaded, Event, LaneId, Outcome};
+use crate::engine::{DiffKey, Engine, Event, LaneId, Outcome};
 use crate::git::cmd::{Cancel, Progress};
 use crate::git::diff::{self, Options};
 use crate::git::ops::{self, Push, Side};
@@ -29,19 +30,19 @@ use crate::git::status::{self, FileChange, Pending, RepoInfo};
 use crate::git::{GitError, history as log};
 use crate::desktop;
 use crate::github::{self, Accounts, HostedRepo, LoginCode};
-use crate::markdown;
 use crate::media;
 use crate::repos::{self, Meta, Summary};
 use crate::secrets;
-use crate::sync::{self, Next};
+use crate::sync::{self};
 use crate::watcher::{self, RepoWatcher};
-use egui::{CentralPanel, Frame, Id, Key, KeyboardShortcut, Modifiers, Panel, Ui};
+use egui::{CentralPanel, Frame, Key, KeyboardShortcut, Modifiers, Panel, Ui};
 use modals::Modal;
+use remote::{Failed, FetchAll, Quiet, settle};
+use toasts::Toast;
 use session::{Draft, Session, Tab, Writing};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 use theme::pal;
 
@@ -70,6 +71,8 @@ pub enum Cmd {
     WriteAnyway,
     CancelWrite,
     UndoCommit,
+    /// Ver lo que guarda un borrador, sin recuperarlo.
+    ShowStash(String),
     SetAmend(bool),
     Discard(Vec<FileChange>),
     DiscardLines(String, Vec<bool>),
@@ -142,37 +145,6 @@ pub struct Known {
     pub summary: Option<Summary>,
 }
 
-pub struct FetchAll {
-    pub done: usize,
-    pub total: usize,
-    stop: Arc<Stop>,
-}
-
-/// Consulta de fondo en curso.
-pub struct Quiet {
-    pub root: PathBuf,
-    cancel: Cancel,
-    done: Arc<AtomicBool>,
-    since: Instant,
-    expired: bool,
-}
-
-/// Último fallo de una consulta de fondo.
-pub struct Failed {
-    pub at: Instant,
-    pub why: String,
-    count: u32,
-}
-
-/// Espera a que terminen las consultas de fondo ya canceladas: dos `fetch` a la
-/// vez en el mismo repositorio chocan.
-fn settle(list: &[Arc<AtomicBool>]) {
-    let start = Instant::now();
-    while list.iter().any(|d| !d.load(Ordering::Acquire)) && start.elapsed() < Duration::from_secs(4) {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
 pub struct Login {
     pub code: Option<LoginCode>,
     cancel: Cancel,
@@ -184,12 +156,6 @@ pub struct Busy {
     pub cancel: Option<Cancel>,
     /// Rama a la que se intentaba cambiar, por si hay que ofrecer un stash.
     switching: Option<(String, bool)>,
-}
-
-pub struct Toast {
-    text: String,
-    error: Option<GitError>,
-    born: Instant,
 }
 
 pub struct App {
@@ -223,6 +189,9 @@ pub struct App {
     /// Al cerrar la ventana se oculta en vez de terminar. Lo activa `main`.
     pub resident: bool,
     menu: Option<bool>,
+    /// La ventana es angosta: el panel lateral se guarda para dejarle sitio al diff.
+    narrow: bool,
+    peek: bool,
     splash: Option<splash::Splash>,
     /// Hay una instalación de GitHub Desktop de la que importar.
     pub desktop: bool,
@@ -264,6 +233,8 @@ impl App {
             badge: 0,
             resident: false,
             menu: None,
+            narrow: false,
+            peek: false,
             splash: None,
             desktop: repos::has_desktop(),
             accounts: None,
@@ -298,18 +269,7 @@ impl App {
                 "Revisa los permisos de la carpeta de configuración de Ramal y vuelve a abrir la app.".into(),
             ),
         };
-        self.toasts.push(Toast { text, error: Some(GitError::new(detail)), born: Instant::now() });
-    }
-
-    pub fn toast(&mut self, text: impl Into<String>) {
-        self.toasts.push(Toast { text: text.into(), error: None, born: Instant::now() });
-    }
-
-    fn fail(&mut self, e: GitError) {
-        if !e.cancelled {
-            self.toasts.retain(|t| t.error.is_none());
-            self.toasts.push(Toast { text: e.to_string(), error: Some(e), born: Instant::now() });
-        }
+        self.toasts.push(Toast { text, error: Some(GitError::new(detail)), born: Instant::now(), action: None });
     }
 
     // ------------------------------------------------------------ lectura
@@ -340,6 +300,7 @@ impl App {
 
     fn opened(&mut self, info: RepoInfo) {
         let mut tab = Tab::Changes;
+        self.peek = false;
         if let Some(s) = self.session.take() {
             tab = s.tab;
             self.drafts.insert(s.info.root.clone(), s.draft);
@@ -392,12 +353,12 @@ impl App {
             Tab::Changes => {
                 let Some(f) = s.selected_file().cloned() else { return };
                 let unborn = s.status.head.is_none();
-                let shown = shown(&s.changes.pane, &DiffKey::Worktree { path: f.path.clone() });
+                let shown = preview::shown(&s.changes.pane, &DiffKey::Worktree { path: f.path.clone() });
                 self.eng.run(LaneId::Diff, s.id, move |r| {
                     let result = diff::worktree(&root, &f, unborn, opts);
                     let binary = result.as_ref().is_ok_and(|d| d.binary);
                     let sizes = if binary { diff::sizes(&root, &f) } else { (None, None) };
-                    let media = load_media(&f.path, opts, shown, || {
+                    let media = preview::load(&f.path, opts, shown, || {
                         // Tamaño y fecha bastan para saber si cambió en disco.
                         let m = std::fs::metadata(root.join(&f.path)).ok();
                         format!("{:?}", m.map(|m| (m.len(), m.modified().ok())))
@@ -414,14 +375,15 @@ impl App {
             }
             Tab::History | Tab::Incoming => {
                 let (Some(d), Some(path)) = (s.history.detail.clone(), s.history.file.clone()) else { return };
-                let shown = shown(&s.history.pane, &DiffKey::Commit { sha: d.sha.clone(), path: path.clone() });
+                let shown = preview::shown(&s.history.pane, &DiffKey::Commit { sha: d.sha.clone(), path: path.clone() });
                 self.eng.run(LaneId::Diff, s.id, move |r| {
                     let orig = d.files.iter().find(|f| f.path == path).and_then(|f| f.orig.as_deref());
-                    let result = diff::commit(&root, d.parent.as_deref(), &d.rev, &path, orig, opts);
-                    let media = load_media(&path, opts, shown, || d.rev.clone(), |o| {
-                        diff::commit(&root, d.parent.as_deref(), &d.rev, &path, orig, o)
+                    let (from, to) = d.between(&path);
+                    let result = diff::commit(&root, from, &to, &path, orig, opts);
+                    let media = preview::load(&path, opts, shown, || to.clone(), |o| {
+                        diff::commit(&root, from, &to, &path, orig, o)
                     }, |rel, old| {
-                        let (rev, rel) = if old { (d.parent.as_deref()?, orig.unwrap_or(rel)) } else { (d.rev.as_str(), rel) };
+                        let (rev, rel) = if old { (from?, orig.unwrap_or(rel)) } else { (to.as_str(), rel) };
                         Some(media::Source::Git(root.clone(), format!("{rev}:{rel}")))
                     });
                     r.send(Event::Diff { key: DiffKey::Commit { sha: d.sha.clone(), path }, result, sizes: (None, None), media });
@@ -469,8 +431,13 @@ impl App {
     fn load_detail(&mut self, sha: String) {
         let Some(s) = &self.session else { return };
         let root = s.info.root.clone();
+        let stash = s.refs.stashes.iter().any(|x| x.sha == sha);
         self.eng.run(LaneId::Detail, s.id, move |r| {
-            r.send(Event::Detail(if sha == log::ALL { log::incoming_detail(&root) } else { log::detail(&root, &sha) }));
+            r.send(Event::Detail(match &*sha {
+                log::ALL => log::incoming_detail(&root),
+                _ if stash => log::stash_detail(&root, &sha),
+                _ => log::detail(&root, &sha),
+            }));
         });
     }
 
@@ -621,7 +588,9 @@ impl App {
                         h.commits.truncate(skip);
                         h.commits.extend(p.commits);
                         (h.graph, h.complete) = (p.graph, p.complete);
-                        let keep = h.selected.as_ref().is_some_and(|x| h.commits.iter().any(|c| *c.sha == **x));
+                        let stashes = &s.refs.stashes;
+                        let known = |x: &String| h.commits.iter().any(|c| *c.sha == **x) || stashes.iter().any(|t| t.sha == *x);
+                        let keep = h.selected.as_ref().is_some_and(known);
                         if !keep && let Some(first) = h.commits.first().map(|c| c.sha.to_string()) {
                             self.cmds.push(Cmd::SelectCommit(first));
                         }
@@ -759,11 +728,17 @@ impl App {
                 self.open(p);
             }
             Ok(Outcome::Committed) => {
+                let amended = self.session.as_ref().is_some_and(|s| current && s.draft.amend);
                 if let Some(s) = self.session.as_mut().filter(|_| current) {
                     s.draft = Draft::default();
                     s.changes.partial.clear();
                 }
-                self.toast("Commit creado");
+                // Deshacer una corrección quitaría también el commit de antes.
+                if current && !amended {
+                    self.offer("Commit creado", "Deshacer", Cmd::UndoCommit);
+                } else {
+                    self.toast(if amended { "Commit corregido" } else { "Commit creado" });
+                }
             }
             Ok(Outcome::Secrets(found)) => {
                 if current {
@@ -781,6 +756,7 @@ impl App {
             Ok(Outcome::Message(m)) => {
                 if let Some(s) = self.session.as_mut().filter(|_| current) {
                     s.draft.set(&m);
+                    s.draft.amended = Some(s.draft.message());
                 }
             }
             Err(e) => match busy.and_then(|b| b.switching) {
@@ -815,25 +791,6 @@ impl App {
             s.name = self.cfg.label(&s.info.root);
         }
         self.load_repos();
-    }
-
-    fn fetched_all(&mut self, failed: Vec<(PathBuf, GitError)>) {
-        if failed.iter().any(|f| f.1.cancelled) {
-            self.toast("Búsqueda cancelada");
-        } else if failed.is_empty() {
-            let n = self.repos.values().filter(|k| k.summary.as_ref().is_some_and(|s| s.behind > 0)).count();
-            self.toast(match n {
-                0 => "Todos al día con el remoto".into(),
-                1 => "Hay cambios por traer en 1 repositorio".into(),
-                _ => format!("Hay cambios por traer en {n} repositorios"),
-            });
-        } else {
-            let list: Vec<String> =
-                failed.iter().map(|(p, e)| format!("{}\n{}\n", self.cfg.label(p), e.detail)).collect();
-            let text = format!("No se pudo consultar {} de tus repositorios", failed.len());
-            self.toasts.push(Toast { text, error: Some(GitError::new(list.join("\n"))), born: Instant::now() });
-        }
-        self.refresh(true);
     }
 
     // ----------------------------------------------------------- comandos
@@ -889,33 +846,6 @@ impl App {
         });
     }
 
-    fn start_fetch_all(&mut self) {
-        if self.fetch_all.is_some() {
-            return;
-        }
-        let gone = |p: &PathBuf| self.repos.get(p).and_then(|k| k.summary.as_ref()).is_some_and(|s| s.missing);
-        let paths: Vec<PathBuf> = self.cfg.repos.iter().map(|r| r.path.clone()).filter(|p| !gone(p)).collect();
-        if paths.is_empty() {
-            return;
-        }
-        let stop = Arc::new(Stop::default());
-        self.fetch_all = Some(FetchAll { done: 0, total: paths.len(), stop: stop.clone() });
-        let wait: Vec<_> = self.quiet.values().map(|q| (q.cancel.cancel(), q.done.clone()).1).collect();
-        self.eng.run(LaneId::Sync, 0, move |r| {
-            settle(&wait);
-            let failed = std::sync::Mutex::new(Vec::new());
-            bulk::fetch(&paths, &stop, |i, found| {
-                match found {
-                    Found::Failed(e) => failed.lock().unwrap().push((paths[i].clone(), e)),
-                    Found::Fetched => r.send(Event::Summary(paths[i].clone(), repos::summary(&paths[i]))),
-                    Found::Same | Found::NoRemote => {}
-                }
-                r.send(Event::FetchStep);
-            });
-            r.send(Event::FetchDone(failed.into_inner().unwrap()));
-        });
-    }
-
     fn root(&self) -> PathBuf {
         self.session.as_ref().map(|s| s.info.root.clone()).unwrap_or_default()
     }
@@ -965,6 +895,10 @@ impl App {
                     s.history.reveal = true;
                 }
                 self.load_detail(sha);
+            }
+            Cmd::ShowStash(sha) => {
+                self.run(ctx, Cmd::Tab(Tab::History));
+                self.run(ctx, Cmd::SelectCommit(sha));
             }
             Cmd::SelectCommitFile(p) => {
                 if let Some(s) = &mut self.session {
@@ -1031,6 +965,10 @@ impl App {
             Cmd::SetAmend(on) => {
                 let Some(s) = &mut self.session else { return };
                 s.draft.amend = on;
+                // Al arrepentirse, el mensaje prestado se devuelve si nadie lo tocó.
+                if !on && s.draft.amended.take().is_some_and(|m| m == s.draft.message()) {
+                    s.draft.set("");
+                }
                 if on && s.draft.is_empty() {
                     self.op("Leyendo mensaje", |i| ops::last_message(&i.root).map(Outcome::Message));
                 }
@@ -1184,6 +1122,7 @@ impl App {
                 ctx.copy_text(t);
                 self.toast("Copiado");
             }
+            Cmd::ToggleSidebar if self.narrow => self.peek = !self.peek,
             Cmd::ToggleSidebar => {
                 self.cfg.sidebar = !self.cfg.sidebar;
                 self.cfg.save();
@@ -1310,103 +1249,6 @@ impl App {
         self.auto_fetch(ctx);
     }
 
-    /// Consulta el remoto sin que lo pidan, si vale la pena (ver `sync`).
-    fn auto_fetch(&mut self, ctx: &egui::Context) {
-        for q in self.quiet.values_mut().filter(|q| !q.expired) {
-            match sync::PATIENCE.checked_sub(q.since.elapsed()) {
-                Some(left) => ctx.request_repaint_after(left),
-                None => {
-                    q.expired = true;
-                    q.cancel.cancel();
-                }
-            }
-        }
-        if !self.cfg.auto_fetch || self.busy.is_some() || self.fetch_all.is_some() {
-            return;
-        }
-        self.fetch_others(ctx);
-        let Some(s) = &mut self.session else { return };
-        let key = s.info.common_dir.clone();
-        let free = self.quiet.len() < sync::SLOTS && !self.quiet.contains_key(&key);
-        let ready = s.loaded && s.status.pending.is_none() && !s.refs.remotes.is_empty();
-        let next = sync::decide(&sync::Facts {
-            allowed: free && ready,
-            here: s.opened_at.elapsed(),
-            // Una fecha futura (reloj cambiado) cuenta como desconocida.
-            age: s.last_fetch.and_then(|t| t.elapsed().ok()),
-            fresh_for: s.fresh_for,
-            failed: self.failed.get(&key).map(|f| (f.at.elapsed(), f.count)),
-            offline: self.offline.map(|t| t.elapsed()),
-        });
-        match next {
-            Next::No => {}
-            Next::Wait(d) => ctx.request_repaint_after(d),
-            Next::Fresh(d) => {
-                s.fresh_for = sync::PERIOD;
-                ctx.request_repaint_after(d);
-            }
-            Next::Fetch => {
-                let remote = s.refs.remote_for(s.status.upstream.as_deref()).map(|r| r.name.clone());
-                let root = s.info.root.clone();
-                self.start_quiet(root, key, remote);
-            }
-        }
-    }
-
-    /// Mantiene al día los recientes y fijados, de a poco.
-    fn fetch_others(&mut self, ctx: &egui::Context) {
-        if let Some(left) = sync::ROUND.checked_sub(self.round.elapsed()) {
-            ctx.request_repaint_after(left);
-            return;
-        }
-        self.round = Instant::now();
-        ctx.request_repaint_after(sync::ROUND);
-        let here = self.session.as_ref().map(|s| s.info.common_dir.clone());
-        let pinned = self.cfg.repos.iter().filter(|r| r.pinned).map(|r| r.path.clone());
-        let list: Vec<PathBuf> = pinned.chain(self.cfg.recent.iter().cloned()).collect();
-        for root in list {
-            let Some(key) = repos::git_dir(&root).filter(|k| Some(k) != here.as_ref()) else { continue };
-            let free = self.quiet.len() < sync::SLOTS && !self.quiet.contains_key(&key);
-            let next = sync::decide(&sync::Facts {
-                allowed: free,
-                here: sync::PERIOD,
-                age: repos::fetched_at(&key).and_then(|t| t.elapsed().ok()),
-                fresh_for: sync::OTHERS,
-                failed: self.failed.get(&key).map(|f| (f.at.elapsed(), f.count)),
-                offline: self.offline.map(|t| t.elapsed()),
-            });
-            if next == Next::Fetch {
-                self.start_quiet(root, key, None);
-            }
-        }
-    }
-
-    fn start_quiet(&mut self, root: PathBuf, key: PathBuf, remote: Option<String>) {
-        let (cancel, done) = (Cancel::default(), Arc::new(AtomicBool::new(false)));
-        let q = Quiet { root: root.clone(), cancel: cancel.clone(), done: done.clone(), since: Instant::now(), expired: false };
-        self.quiet.insert(key.clone(), q);
-        let r = self.eng.reply(0);
-        // Hilo propio: un remoto lento no hace esperar a los demás.
-        std::thread::spawn(move || {
-            let result = match remote.or_else(|| repos::remote_name(&root)) {
-                Some(remote) => ops::fetch_quiet(&root, &remote, &cancel),
-                None => Err(GitError::new("Sin remoto")),
-            };
-            done.store(true, Ordering::Release);
-            let summary = result.is_ok().then(|| repos::summary(&root));
-            r.send(Event::BackgroundFetch { key, result, summary });
-        });
-    }
-
-    /// Cuántos repositorios tienen commits por traer, sobre el ícono del Dock.
-    fn update_badge(&mut self) {
-        let n = self.repos.values().filter(|k| k.summary.as_ref().is_some_and(|s| s.behind > 0)).count();
-        if self.resident && n != self.badge {
-            self.badge = n;
-            desktop::badge(n);
-        }
-    }
-
     /// Se aparta sin cerrarse.
     fn hide(&mut self, ctx: &egui::Context) {
         if let Some(s) = &mut self.session {
@@ -1449,45 +1291,6 @@ impl App {
         }
     }
 
-    fn quiet_done(&mut self, key: PathBuf, result: Result<(), GitError>, summary: Option<Summary>) {
-        let Some(q) = self.quiet.remove(&key) else { return };
-        let current = self.session.as_ref().is_some_and(|s| s.info.common_dir == key);
-        if let Err(e) = result {
-            // Se apartó para dejar paso a una operación del usuario: no es un fallo.
-            if e.cancelled && !q.expired {
-                return;
-            }
-            let why = if q.expired { "El remoto tardó demasiado en responder".to_owned() } else { e.to_string() };
-            if q.expired || sync::is_network(&e.detail) {
-                self.offline = Some(Instant::now());
-            }
-            let count = self.failed.get(&key).map_or(0, |f| f.count) + 1;
-            self.failed.insert(key, Failed { at: Instant::now(), why, count });
-            return;
-        }
-        self.failed.remove(&key);
-        self.offline = None;
-        self.fetched.insert(key, SystemTime::now());
-        let Some(new) = summary else { return };
-        let old = self.repos.entry(q.root).or_default().summary.replace(new.clone()).unwrap_or_default();
-        let Some(s) = self.session.as_mut().filter(|_| current) else { return };
-        s.last_fetch = Some(SystemTime::now());
-        s.fresh_for = sync::PERIOD;
-        // Sin novedades no hay nada que releer. Las ramas remotas nuevas las avisa el vigilante.
-        if (new.ahead, new.behind) == (s.status.ahead, s.status.behind) {
-            return;
-        }
-        if self.busy.is_none() {
-            self.refresh(true);
-        }
-        if new.behind > old.behind {
-            self.toast(match new.behind {
-                1 => "Hay 1 commit nuevo. Revísalo en «Por traer».".to_owned(),
-                n => format!("Hay {n} commits por traer. Revísalos en «Por traer»."),
-            });
-        }
-    }
-
     fn shortcuts(&mut self, ctx: &egui::Context) {
         const C: Modifiers = Modifiers::COMMAND;
         const CS: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
@@ -1510,6 +1313,17 @@ impl App {
         if hit(C, Key::Comma) {
             self.modal = Some(Modal::settings(self));
         }
+        if hit(C, Key::Slash) {
+            self.modal = Some(Modal::Shortcuts);
+        }
+        if hit(C, Key::F) {
+            let id = match self.session.as_ref().map(|s| s.tab) {
+                Some(Tab::Changes) => changes::filter_id(),
+                Some(Tab::History) => history::filter_id(),
+                _ => repolist::filter_id(),
+            };
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
         if hit(C, Key::T) {
             self.cmds.push(Cmd::Palette(palette::Scope::Repos));
         }
@@ -1525,12 +1339,15 @@ impl App {
             (C, Key::Num1, Cmd::Tab(Tab::Changes)),
             (C, Key::Num2, Cmd::Tab(Tab::History)),
             (C, Key::Num3, Cmd::Tab(Tab::Incoming)),
-            (C, Key::R, Cmd::Refresh),
             (C, Key::B, Cmd::ToggleSidebar),
         ] {
             if hit(m, k) {
                 self.cmds.push(c);
             }
+        }
+        if hit(C, Key::R) {
+            let remote = self.session.as_ref().is_some_and(|s| !s.refs.remotes.is_empty());
+            self.cmds.push(if remote && self.busy.is_none() { Cmd::Fetch } else { Cmd::Refresh });
         }
         if hit(C, Key::Enter) && changes::can_commit(self.session.as_ref().unwrap(), self.busy.is_some()) {
             self.cmds.push(Cmd::Commit);
@@ -1539,10 +1356,35 @@ impl App {
 
     // ------------------------------------------------------------- pintado
 
+    /// Si el panel lateral ocupa su sitio, y no solo flota encima.
+    pub fn side(&self) -> bool {
+        self.cfg.sidebar && !self.narrow
+    }
+
+    /// En una ventana angosta el panel se abre sobre el contenido, sin aplastarlo.
+    fn floating_side(&mut self, ctx: &egui::Context, full: egui::Rect) {
+        let p = if ctx.global_style().visuals.dark_mode { &theme::DARK } else { &theme::LIGHT };
+        let rect = egui::Rect::from_min_size(full.min, egui::vec2(272.0, full.height()));
+        let area = egui::Area::new(egui::Id::unique("lateral flotante")).fixed_pos(full.min).order(egui::Order::Middle);
+        area.show(ctx, |ui| {
+            ui.set_min_size(full.size());
+            // El velo recibe el clic de fuera: cierra el panel sin pulsar lo que hay debajo.
+            let away = ui.interact(full, ui.scope_id().with("fuera"), egui::Sense::click_and_drag());
+            ui.painter().rect_filled(full, 0.0, egui::Color32::from_black_alpha(90));
+            ui.painter().rect_filled(rect, 0.0, p.bg);
+            ui.painter().vline(rect.right(), rect.y_range(), egui::Stroke::new(1.0, p.line));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| sidebar::show(self, ui));
+            if away.clicked() {
+                self.peek = false;
+            }
+        });
+    }
+
     pub fn draw(&mut self, ui: &mut Ui) {
         let p = pal(ui);
         let empty = self.session.is_none();
-        if self.cfg.sidebar && !(empty && self.cfg.repos.is_empty()) {
+        self.narrow = !empty && ui.max_rect().width() < 900.0;
+        if self.cfg.sidebar && !self.narrow && !(empty && self.cfg.repos.is_empty()) {
             Panel::left("lateral")
                 .resizable(true)
                 .default_size(272.0)
@@ -1567,59 +1409,12 @@ impl App {
             });
         }
         let ctx = ui.ctx().clone();
+        if self.narrow && self.peek {
+            self.floating_side(&ctx, ui.max_rect());
+        }
         palette::show(self, &ctx);
         modals::show(self, &ctx);
         self.draw_toasts(&ctx);
-    }
-
-    fn draw_toasts(&mut self, ctx: &egui::Context) {
-        if self.splash.is_some() {
-            // Esperan a que se vaya la bienvenida, con su tiempo completo.
-            self.toasts.iter_mut().for_each(|t| t.born = Instant::now());
-            return;
-        }
-        let life = |t: &Toast| Duration::from_secs(if t.error.is_some() { 20 } else { 3 });
-        self.toasts.retain(|t| t.born.elapsed() < life(t));
-        if self.toasts.is_empty() {
-            return;
-        }
-        if let Some(next) = self.toasts.iter().map(|t| life(t).saturating_sub(t.born.elapsed())).min() {
-            ctx.request_repaint_after(next);
-        }
-        let mut close = None;
-        let mut detail = None;
-        egui::Area::new(Id::unique("avisos"))
-            .anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -16.0])
-            .order(egui::Order::Tooltip)
-            .show(ctx, |ui| {
-                let p = pal(ui);
-                for (i, t) in self.toasts.iter().enumerate() {
-                    let edge = if t.error.is_some() { p.del } else { p.line };
-                    let frame = Frame::popup(ui.style()).fill(p.raised).stroke(egui::Stroke::new(1.0, edge));
-                    frame.inner_margin(12.0).show(ui, |ui| {
-                        ui.set_max_width(400.0);
-                        ui.label(&t.text);
-                        if let Some(e) = &t.error {
-                            ui.horizontal(|ui| {
-                                if t.text != e.detail && widgets::Btn::new("Ver detalle").height(24.0).show(ui).clicked() {
-                                    detail = Some((i, e.clone()));
-                                }
-                                if widgets::Btn::new("Cerrar").kind(widgets::Kind::Ghost).height(24.0).show(ui).clicked() {
-                                    close = Some(i);
-                                }
-                            });
-                        }
-                    });
-                    ui.add_space(6.0);
-                }
-            });
-        if let Some((i, e)) = detail {
-            self.modal = Some(Modal::ErrorDetail(e));
-            close = Some(i);
-        }
-        if let Some(i) = close {
-            self.toasts.remove(i);
-        }
     }
 
     /// Refleja lo que se cambió desde la línea de comandos.
@@ -1655,70 +1450,12 @@ impl App {
     }
 }
 
-/// Lo que ya está en pantalla para ese archivo, si lo hay.
-fn shown(pane: &session::DiffPane, key: &DiffKey) -> Option<u64> {
-    pane.preview.as_ref().filter(|_| pane.key.as_ref() == Some(key)).map(|p| p.stamp)
-}
-
-/// Prepara la vista previa fuera de la interfaz. `source` recibe la ruta y
-/// si se pide la versión anterior.
-fn load_media(
-    path: &str,
-    opts: Options,
-    shown: Option<u64>,
-    version: impl Fn() -> String,
-    diff: impl Fn(Options) -> crate::git::Result<diff::Diff>,
-    source: impl Fn(&str, bool) -> Option<media::Source>,
-) -> Loaded {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    let made = if media::is_image(path) || opts.preview && media::is_svg(path) {
-        version().hash(&mut h);
-        if shown == Some(h.finish()) {
-            return Loaded::Same;
-        }
-        let get = |old| source(path, old).and_then(|s| media::image(s, 1600));
-        let (old, new) = (get(true), get(false));
-        preview::Media::Images { old, new }
-    } else if media::is_video(path) || media::is_audio(path) {
-        version().hash(&mut h);
-        if shown == Some(h.finish()) {
-            return Loaded::Same;
-        }
-        let get = |old| source(path, old).and_then(media::clip);
-        preview::Media::Clips { video: media::is_video(path), old: get(true), new: get(false) }
-    } else if opts.preview && markdown::is_markdown(path) {
-        let Ok(d) = diff(Options { whole_file: true, ..Default::default() }) else { return Loaded::None };
-        if d.binary || d.truncated {
-            return Loaded::None;
-        }
-        (0..d.lines.len()).for_each(|i| (d.lines[i].kind, d.text(i)).hash(&mut h));
-        if shown == Some(h.finish()) {
-            return Loaded::Same;
-        }
-        let rows = markdown::compare(&d);
-        let mut pictures = HashMap::new();
-        for r in &rows {
-            // Un tope, para que un catálogo de capturas no llene la memoria.
-            if let markdown::Kind::Picture { url, .. } = &r.kind
-                && pictures.len() < 24
-                && let Some(rel) = markdown::local_path(path, url).filter(|p| media::is_image(p) || media::is_svg(p))
-            {
-                pictures.entry(url.clone()).or_insert_with(|| source(&rel, false).and_then(|s| media::image(s, 900)));
-            }
-        }
-        preview::Media::Markdown(preview::Doc { rows, pictures })
-    } else {
-        return Loaded::None;
-    };
-    Loaded::New(Box::new(made), h.finish())
-}
-
-pub fn pending_text(op: Pending, conflicts: usize) -> String {
-    match conflicts {
-        0 => format!("{} en curso, sin conflictos", op.label()),
-        1 => format!("{} en curso, 1 conflicto", op.label()),
-        n => format!("{} en curso, {n} conflictos", op.label()),
+/// `left`: archivos que todavía tienen marcas de conflicto.
+pub fn pending_text(op: Pending, left: usize) -> String {
+    match left {
+        0 => format!("{} en curso. Todo listo para terminar.", op.label()),
+        1 => format!("{} en curso. Falta resolver 1 archivo.", op.label()),
+        n => format!("{} en curso. Falta resolver {n} archivos.", op.label()),
     }
 }
 

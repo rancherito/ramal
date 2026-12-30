@@ -83,7 +83,7 @@ fn origin(config: &str) -> Option<&str> {
 pub fn meta(root: &Path) -> Meta {
     let config = git_dir(root).and_then(|d| std::fs::read_to_string(d.join("config")).ok()).unwrap_or_default();
     let web = origin(&config).and_then(refs::web_url);
-    let owner = web.as_ref().and_then(|w| w.splitn(5, '/').nth(3)).map(str::to_owned);
+    let owner = web.as_ref().and_then(|w| w.split('/').nth(3)).map(str::to_owned);
     let parent = root.ancestors().skip(1).find(|a| a.join(".git").exists()).map(name_of);
     Meta { owner, parent, web }
 }

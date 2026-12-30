@@ -1,8 +1,11 @@
 //! Vista previa de imágenes y Markdown.
 
 use super::icons::{self, Icon};
+use super::session::DiffPane;
 use super::theme::{Palette, REGULAR, SEMIBOLD, fmt, pal};
 use super::widgets::{self, mono};
+use crate::engine::{DiffKey, Loaded};
+use crate::git::diff::{self, Options};
 use crate::markdown::{self, Change, Inline, Kind, Marker, Row};
 use crate::av::{self, Player};
 use crate::media::{self, Clip, ClipSide, Picture, Side};
@@ -556,4 +559,63 @@ fn links(ui: &Ui, t: &Inline, g: &Galley, at: Pos2) {
         }
     }
     resp.on_hover_text(url);
+}
+
+/// Lo que ya está en pantalla para ese archivo, si lo hay.
+pub fn shown(pane: &DiffPane, key: &DiffKey) -> Option<u64> {
+    pane.preview.as_ref().filter(|_| pane.key.as_ref() == Some(key)).map(|p| p.stamp)
+}
+
+/// Prepara la vista previa fuera de la interfaz. `source` recibe la ruta y
+/// si se pide la versión anterior.
+pub fn load(
+    path: &str,
+    opts: Options,
+    shown: Option<u64>,
+    version: impl Fn() -> String,
+    diff: impl Fn(Options) -> crate::git::Result<diff::Diff>,
+    source: impl Fn(&str, bool) -> Option<media::Source>,
+) -> Loaded {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    let made = if media::is_image(path) || opts.preview && media::is_svg(path) {
+        version().hash(&mut h);
+        if shown == Some(h.finish()) {
+            return Loaded::Same;
+        }
+        let get = |old| source(path, old).and_then(|s| media::image(s, 1600));
+        let (old, new) = (get(true), get(false));
+        Media::Images { old, new }
+    } else if media::is_video(path) || media::is_audio(path) {
+        version().hash(&mut h);
+        if shown == Some(h.finish()) {
+            return Loaded::Same;
+        }
+        let get = |old| source(path, old).and_then(media::clip);
+        Media::Clips { video: media::is_video(path), old: get(true), new: get(false) }
+    } else if opts.preview && markdown::is_markdown(path) {
+        let Ok(d) = diff(Options { whole_file: true, ..Default::default() }) else { return Loaded::None };
+        if d.binary || d.truncated {
+            return Loaded::None;
+        }
+        (0..d.lines.len()).for_each(|i| (d.lines[i].kind, d.text(i)).hash(&mut h));
+        if shown == Some(h.finish()) {
+            return Loaded::Same;
+        }
+        let rows = markdown::compare(&d);
+        let mut pictures = HashMap::new();
+        for r in &rows {
+            // Un tope, para que un catálogo de capturas no llene la memoria.
+            if let markdown::Kind::Picture { url, .. } = &r.kind
+                && pictures.len() < 24
+                && let Some(rel) = markdown::local_path(path, url).filter(|p| media::is_image(p) || media::is_svg(p))
+            {
+                pictures.entry(url.clone()).or_insert_with(|| source(&rel, false).and_then(|s| media::image(s, 900)));
+            }
+        }
+        Media::Markdown(Doc { rows, pictures })
+    } else {
+        return Loaded::None;
+    };
+    Loaded::New(Box::new(made), h.finish())
 }

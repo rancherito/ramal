@@ -250,7 +250,7 @@ mod mac {
             drop(ctx);
             CGContextRelease(cg);
             // El sistema entrega el color ya multiplicado por la transparencia.
-            for px in rgba.chunks_exact_mut(4).filter(|px| px[3] > 0 && px[3] < 255) {
+            for px in rgba.as_chunks_mut::<4>().0.iter_mut().filter(|px| px[3] > 0 && px[3] < 255) {
                 let a = u32::from(px[3]);
                 px[..3].iter_mut().for_each(|c| *c = (u32::from(*c) * 255 / a).min(255) as u8);
             }

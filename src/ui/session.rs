@@ -133,6 +133,8 @@ pub struct Draft {
     pub amend: bool,
     /// El mensaje tal como lo escribió la IA, para saber si alguien lo editó.
     pub written: Option<String>,
+    /// El mensaje del commit que se está corrigiendo, tal como estaba.
+    pub amended: Option<String>,
 }
 
 impl Draft {

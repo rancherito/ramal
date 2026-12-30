@@ -387,11 +387,11 @@ fn codex_args(off: &[&'static str], extra: &[&'static str]) -> Vec<&'static str>
 /// Lo último que dijo, o por qué no pudo. Responde un evento JSON por línea.
 fn last_message(out: &str) -> Option<std::result::Result<String, String>> {
     let events = || out.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok());
-    let said = events().filter(|e| e["type"] == "item.completed" && e["item"]["type"] == "agent_message");
-    if let Some(t) = said.last().and_then(|e| Some(e["item"]["text"].as_str()?.to_owned())) {
+    let mut said = events().filter(|e| e["type"] == "item.completed" && e["item"]["type"] == "agent_message");
+    if let Some(t) = said.next_back().and_then(|e| Some(e["item"]["text"].as_str()?.to_owned())) {
         return Some(Ok(t));
     }
-    let failed = events().filter(|e| e["type"] == "turn.failed" || e["type"] == "error").last()?;
+    let failed = events().rfind(|e| e["type"] == "turn.failed" || e["type"] == "error")?;
     let text = failed["error"]["message"].as_str().or(failed["message"].as_str())?;
     // El servidor manda su error como JSON dentro del texto.
     let inner = serde_json::from_str::<serde_json::Value>(text).ok();

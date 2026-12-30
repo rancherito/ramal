@@ -113,7 +113,7 @@ fn parse(out: &[u8], bytes: u64) -> Option<Result<Picture, String>> {
         return Some(Err(String::from_utf8_lossy(rest).into_owned()));
     }
     let (head, rgba) = rest.split_at_checked(16)?;
-    let n: Vec<u32> = head.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let n: Vec<u32> = head.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     let size = [n[2] as usize, n[3] as usize];
     (rgba.len() == size[0] * size[1] * 4)
         .then(|| Ok(Picture { full: (n[0], n[1]), bytes, size, rgba: rgba.to_vec() }))

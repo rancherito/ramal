@@ -270,6 +270,19 @@ pub struct Detail {
     pub message: String,
     pub when: String,
     pub files: Vec<CommitFile>,
+    /// En un borrador, los archivos nuevos: git los guarda en un commit aparte.
+    pub untracked: Vec<String>,
+}
+
+impl Detail {
+    /// Entre qué dos versiones está el cambio de un archivo.
+    pub fn between(&self, path: &str) -> (Option<&str>, String) {
+        if self.untracked.iter().any(|p| p == path) {
+            (None, format!("{}^3", self.rev))
+        } else {
+            (self.parent.as_deref(), self.rev.clone())
+        }
+    }
 }
 
 /// Mensaje y archivos de un commit, comparado con su primer padre.
@@ -279,7 +292,19 @@ pub fn detail(root: &Path, sha: &str) -> Result<Detail> {
     let (parents, when, message) = (f.next().unwrap_or(""), f.next().unwrap_or(""), f.next().unwrap_or(""));
     let parent = parents.split(' ').next().filter(|p| !p.is_empty()).map(str::to_owned);
     let files = changed(root, parent.as_deref(), sha)?;
-    Ok(Detail { sha: sha.into(), rev: sha.into(), parent, message: message.trim().into(), when: when.into(), files })
+    Ok(Detail { sha: sha.into(), rev: sha.into(), parent, message: message.trim().into(), when: when.into(), files, untracked: Vec::new() })
+}
+
+/// Lo que guarda un borrador, con sus archivos nuevos.
+pub fn stash_detail(root: &Path, sha: &str) -> Result<Detail> {
+    let mut d = detail(root, sha)?;
+    let extra = format!("{sha}^3");
+    if cmd::read(root, &["rev-parse", "--verify", "-q", &extra]).is_ok() {
+        let new = changed(root, None, &extra)?;
+        d.untracked = new.iter().map(|f| f.path.clone()).collect();
+        d.files.extend(new);
+    }
+    Ok(d)
 }
 
 fn changed(root: &Path, parent: Option<&str>, rev: &str) -> Result<Vec<CommitFile>> {
@@ -309,7 +334,7 @@ pub fn incoming_detail(root: &Path) -> Result<Detail> {
     let rev = cmd::read_text(root, &["rev-parse", "--verify", UPSTREAM])?;
     let base = cmd::read_text(root, &["merge-base", "HEAD", &rev]).or_else(|_| cmd::read_text(root, &["rev-parse", "HEAD"]))?;
     let files = changed(root, Some(&base), &rev)?;
-    Ok(Detail { sha: ALL.into(), rev, parent: Some(base), message: String::new(), when: String::new(), files })
+    Ok(Detail { sha: ALL.into(), rev, parent: Some(base), message: String::new(), when: String::new(), files, untracked: Vec::new() })
 }
 
 /// Archivos que chocarían al integrar. Ensaya la fusión en memoria, sin tocar
