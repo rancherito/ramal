@@ -26,6 +26,7 @@ mod other {
     pub fn hide() {}
     pub fn menu(_: bool) {}
     pub fn badge(_: usize) {}
+    pub fn tall_title(_: bool) {}
     pub fn reduce_motion() -> bool {
         false
     }
@@ -100,6 +101,31 @@ mod mac {
             let text = (n > 0).then(|| NSString::from_str(&n.to_string()));
             if let Some(t) = tile {
                 let _: () = msg_send![&*t, setBadgeLabel: text.as_deref()];
+            }
+        }
+    }
+
+    /// Barra de título tan alta como la de Ramal, con los botones de la ventana
+    /// centrados en ella. macOS solo lo hace si la ventana tiene una barra de
+    /// herramientas: se le pone una vacía. A pantalla completa taparía la nuestra.
+    pub fn tall_title(on: bool) {
+        const UNIFIED: isize = 3;
+        const NO_LINE: isize = 1;
+        const FULL_CONTENT: usize = 1 << 15;
+        unsafe {
+            let list: Retained<AnyObject> = msg_send![&*app(), windows];
+            let count: usize = msg_send![&*list, count];
+            for i in 0..count {
+                let w: Retained<AnyObject> = msg_send![&*list, objectAtIndex: i];
+                // macOS crea ventanas propias, como la de los menús.
+                let mask: usize = msg_send![&*w, styleMask];
+                if mask & FULL_CONTENT == 0 {
+                    continue;
+                }
+                let bar: Option<Retained<AnyObject>> = on.then(|| msg_send![class!(NSToolbar), new]);
+                let _: () = msg_send![&*w, setToolbar: bar.as_deref()];
+                let _: () = msg_send![&*w, setToolbarStyle: UNIFIED];
+                let _: () = msg_send![&*w, setTitlebarSeparatorStyle: NO_LINE];
             }
         }
     }

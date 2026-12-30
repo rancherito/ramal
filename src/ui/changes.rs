@@ -1,4 +1,4 @@
-//! Pestaña Cambios: archivos, commit y diff.
+//! Pestaña Cambios: archivos y commit en el panel lateral, diff al centro.
 
 use super::diffview::DiffEvent;
 use super::icons::{self, Icon};
@@ -12,9 +12,9 @@ use crate::git::diff::Options;
 use crate::git::ops::Side;
 use crate::git::status::{FileChange, FileKind};
 use crate::github::Accounts;
-use egui::{CentralPanel, Color32, Frame, Id, Key, Margin, Panel, Rect, Role, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
+use egui::{Color32, Frame, Id, Key, Margin, Panel, Rect, Role, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 
-const ROW: f32 = 27.0;
+const ROW: f32 = 28.0;
 
 pub fn can_commit(s: &Session, busy: bool) -> bool {
     let ready = !busy && s.loaded && s.status.pending.is_none() && s.writing.is_none();
@@ -45,72 +45,80 @@ pub fn can_write(s: &Session) -> bool {
 pub fn badge(kind: FileKind, p: &Palette) -> (&'static str, Color32, &'static str) {
     match kind {
         FileKind::New => ("N", p.add, "nuevo"),
-        FileKind::Modified => ("M", p.accent_text, "modificado"),
+        FileKind::Modified => ("M", p.dim, "modificado"),
         FileKind::Deleted => ("E", p.del, "eliminado"),
         FileKind::Renamed => ("R", p.info, "renombrado"),
         FileKind::Conflicted => ("!", p.del, "en conflicto"),
     }
 }
 
-pub fn show(app: &mut App, ui: &mut Ui) {
+/// Nada que guardar ni nada escrito: sobra la caja del commit.
+fn idle(s: &Session) -> bool {
+    s.loaded && s.status.files.is_empty() && s.status.pending.is_none() && !s.draft.amend && s.draft.is_empty()
+}
+
+/// En el panel lateral: los archivos cambiados y la caja del commit.
+pub fn side(app: &mut App, ui: &mut Ui) {
     let p = pal(ui);
     let busy = app.busy.is_some();
     let ai = app.cfg.ai_messages.then_some(app.cfg.ai_writer);
+    let Some(s) = &mut app.session else { return };
+    let cmds = &mut app.cmds;
+    if idle(s) {
+        ui.add_space(22.0);
+        ui.vertical_centered(|ui| ui.label(egui::RichText::new("Sin archivos cambiados").color(p.faint)));
+        return;
+    }
+    // Con poca altura la descripción cede sitio a los archivos.
+    let short = ui.available_height() < 440.0;
+    if let Some(op) = s.status.pending {
+        Panel::top("en curso")
+            .frame(Frame::new().fill(p.select).inner_margin(Margin::symmetric(14, 10)))
+            .show(ui, |ui| {
+                let left = &s.status.unresolved;
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.add(egui::Label::new(egui::RichText::new(pending_text(op, left.len())).color(p.accent_text)).wrap());
+                ui.horizontal(|ui| {
+                    let ready = !busy && left.is_empty();
+                    let done = Btn::new("Terminar").kind(Kind::Primary).height(26.0).enabled(ready).show(ui);
+                    let done = if ready { done } else { done.on_hover_text(format!("Falta resolver:\n{}", left.join("\n"))) };
+                    if done.clicked() {
+                        cmds.push(Cmd::Continue);
+                    }
+                    if Btn::new("Abortar").kind(Kind::Ghost).height(26.0).enabled(!busy).show(ui).clicked() {
+                        cmds.push(Cmd::Show(Box::new(Modal::confirm(
+                            &format!("Abortar {}", op.label().to_lowercase()),
+                            "El repositorio volverá a como estaba antes de empezar. Se perderá lo que hayas resuelto.",
+                            "Abortar",
+                            Cmd::Abort,
+                        ))));
+                    }
+                });
+            });
+    } else {
+        Panel::bottom("commit")
+            .frame(Frame::new().inner_margin(Margin::same(10)))
+            .show(ui, |ui| commit_box(s, busy, ai, short, cmds, ui));
+    }
+    list(s, busy, cmds, ui);
+}
+
+/// Al centro: el diff del archivo elegido.
+pub fn show(app: &mut App, ui: &mut Ui) {
+    let busy = app.busy.is_some();
     let split = &mut app.cfg.split_diff;
     let Some(s) = &mut app.session else { return };
     let cmds = &mut app.cmds;
-    // Sin nada que guardar no hace falta la columna: queda qué hacer ahora.
-    if s.loaded && s.status.files.is_empty() && s.status.pending.is_none() && !s.draft.amend && s.draft.is_empty() {
-        let accounts = app.accounts.as_ref();
-        CentralPanel::default().frame(Frame::new().fill(p.panel)).show(ui, |ui| resting(s, accounts, busy, cmds, ui));
-        return;
-    }
-    Panel::left("lista de cambios")
-        .resizable(true)
-        .default_size(320.0)
-        .size_range(240.0..=560.0)
-        .frame(Frame::new().fill(p.panel))
-        .show(ui, |ui| {
-            if let Some(op) = s.status.pending {
-                Panel::top("en curso")
-                    .frame(Frame::new().fill(p.select).inner_margin(Margin::symmetric(12, 9)))
-                    .show(ui, |ui| {
-                        let left = &s.status.unresolved;
-                        ui.add(egui::Label::new(egui::RichText::new(pending_text(op, left.len())).color(p.accent_text)).wrap());
-                        ui.horizontal(|ui| {
-                            let ready = !busy && left.is_empty();
-                            let done = Btn::new("Terminar").kind(Kind::Primary).height(26.0).enabled(ready).show(ui);
-                            let done = if ready { done } else { done.on_hover_text(format!("Falta resolver:\n{}", left.join("\n"))) };
-                            if done.clicked() {
-                                cmds.push(Cmd::Continue);
-                            }
-                            if Btn::new("Abortar").kind(Kind::Ghost).height(26.0).enabled(!busy).show(ui).clicked() {
-                                cmds.push(Cmd::Show(Box::new(Modal::confirm(
-                                    &format!("Abortar {}", op.label().to_lowercase()),
-                                    "El repositorio volverá a como estaba antes de empezar. Se perderá lo que hayas resuelto.",
-                                    "Abortar",
-                                    Cmd::Abort,
-                                ))));
-                            }
-                        });
-                    });
-            } else {
-                Panel::bottom("commit")
-                    .frame(Frame::new().fill(p.panel).inner_margin(Margin::same(10)))
-                    .show(ui, |ui| commit_box(s, busy, ai, cmds, ui));
-            }
-            list(s, busy, cmds, ui);
-        });
-    CentralPanel::default().frame(Frame::new().fill(p.panel)).show(ui, |ui| {
-        let Some(f) = s.selected_file().cloned() else {
-            return;
-        };
+    if idle(s) {
+        resting(s, app.accounts.as_ref(), busy, cmds, ui);
+    } else if let Some(f) = s.selected_file().cloned() {
         diff_side(s, &f, busy, split, &mut app.opts, cmds, ui);
-    });
+    }
 }
 
 /// Sin cambios locales: qué sigue, en vez de un panel vacío.
 fn resting(s: &Session, accounts: Option<&Accounts>, busy: bool, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
+    let p = pal(ui);
     let st = &s.status;
     let count = |n: u32| if n == 1 { "1 commit".to_owned() } else { format!("{n} commits") };
     let local = s.refs.remotes.is_empty();
@@ -127,27 +135,52 @@ fn resting(s: &Session, accounts: Option<&Accounts>, busy: bool, cmds: &mut Vec<
         ("Todo al día", "No hay cambios sin guardar en un commit.".to_owned(), None)
     };
     let full = ui.max_rect();
-    let area = Rect::from_center_size(full.center(), vec2(240.0f32.min(full.width() - 24.0), 240.0f32.min(full.height())));
-    widgets::empty(ui, Rect::from_center_size(area.center_top() + vec2(0.0, 26.0), vec2(full.width(), 40.0)), title, &body);
-    let list = Rect::from_min_max(area.min + vec2(0.0, 62.0), area.max);
-    ui.scope_builder(UiBuilder::new().max_rect(list), |ui| {
-        ui.spacing_mut().item_spacing.y = 7.0;
+    let area = Rect::from_center_size(full.center(), vec2(340.0f32.min(full.width() - 32.0), 290.0f32.min(full.height())));
+    ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
         let w = ui.available_width();
-        if let Some((text, cmd)) = next && Btn::new(&text).kind(Kind::Primary).width(w).height(30.0).enabled(!busy).show(ui).clicked() {
-            cmds.push(cmd);
-        }
-        let rest = [
-            ("Ver historial", Cmd::Tab(Tab::History)),
-            ("Abrir en el editor", Cmd::OpenEditor(None)),
-            ("Mostrar carpeta", Cmd::Reveal(None)),
-            ("Corregir el último commit", Cmd::SetAmend(true)),
-        ];
-        for (text, cmd) in rest {
-            let amend = matches!(cmd, Cmd::SetAmend(_));
-            if (!amend || st.head.is_some()) && Btn::new(text).kind(Kind::Ghost).width(w).show(ui).clicked() {
+        ui.label(egui::text::LayoutJob::single_section(title.to_owned(), super::theme::fmt(18.0, SEMIBOLD, p.text)));
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(&body).color(p.dim));
+        ui.add_space(16.0);
+        if let Some((text, cmd)) = next {
+            if Btn::new(&text).kind(Kind::Primary).width(w).height(34.0).enabled(!busy).show(ui).clicked() {
                 cmds.push(cmd);
             }
+            ui.add_space(12.0);
         }
+        let rest = [
+            (Icon::Clock, "Ver el historial", "⌘2", Cmd::Tab(Tab::History)),
+            (Icon::Code, "Abrir en el editor", "⇧⌘E", Cmd::OpenEditor(None)),
+            (Icon::Folder, "Mostrar la carpeta", "", Cmd::Reveal(None)),
+            (Icon::Edit, "Corregir el último commit", "", Cmd::SetAmend(true)),
+        ];
+        let top = ui.cursor().min;
+        let mut n = 0;
+        for (icon, text, keys, cmd) in rest {
+            if matches!(cmd, Cmd::SetAmend(_)) && st.head.is_none() {
+                continue;
+            }
+            let (r, resp) = ui.allocate_exact_size(vec2(w, 40.0), Sense::click());
+            widgets::label(&resp, Role::Button, text);
+            if resp.hovered() || resp.has_focus() {
+                ui.painter().rect_filled(r.shrink(3.0), 7.0, p.hover);
+            }
+            if n > 0 {
+                ui.painter().hline(r.x_range().shrink(12.0), r.top(), Stroke::new(1.0, p.line));
+            }
+            let y = r.center().y;
+            icons::draw(ui.painter(), pos2(r.left() + 22.0, y), 14.0, icon, p.dim);
+            widgets::text_at(ui, r.left() + 42.0, y, text, 13.0, 460.0, p.text, w - 100.0);
+            let g = widgets::galley(ui, keys, 11.5, REGULAR, p.faint, 60.0);
+            ui.painter().galley(pos2(r.right() - 14.0 - g.size().x, y - g.size().y / 2.0), g, p.faint);
+            if resp.clicked() {
+                cmds.push(cmd);
+            }
+            n += 1;
+        }
+        let group = Rect::from_min_size(top, vec2(w, 40.0 * n as f32));
+        ui.painter().rect_stroke(group, 10.0, Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
     });
 }
 
@@ -165,54 +198,15 @@ fn list(s: &mut Session, busy: bool, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
     let shown = visible(s);
     // En una fusión entra todo: no hay nada que marcar.
     let merging = s.status.pending.is_some();
-    Frame::new().inner_margin(Margin { left: 10, right: 10, top: 10, bottom: 4 }).show(ui, |ui| {
-        widgets::search(ui, filter_id(), &mut s.changes.filter, "Filtrar archivos");
-        if merging {
-            let n = s.status.files.len();
-            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
-            let text = if n == 1 { "1 archivo".to_owned() } else { format!("{n} archivos") };
-            widgets::text_at(ui, r.left() + 4.0, r.center().y, &text, 12.0, REGULAR, p.dim, r.width());
-            return;
-        }
-        let states: Vec<Tri> = shown.iter().map(|&i| s.state_of(&s.status.files[i])).collect();
-        let all = if !states.is_empty() && states.iter().all(|t| *t == Tri::On) {
-            Tri::On
-        } else if states.iter().all(|t| *t == Tri::Off) {
-            Tri::Off
-        } else {
-            Tri::Some
-        };
-        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
-        widgets::label(&resp, Role::CheckBox, "Incluir todos");
-        widgets::paint_check(ui, pos2(r.left() + 10.0, r.center().y), 15.0, all, resp.hovered());
-        let (n, inc) = (s.status.files.len(), s.included());
-        let text = match n {
-            1 => format!("{inc} de 1 archivo"),
-            _ => format!("{inc} de {n} archivos"),
-        };
-        widgets::text_at(ui, r.left() + 27.0, r.center().y, &text, 12.0, REGULAR, p.dim, r.width() - 90.0);
-        let chosen = s.chosen();
-        if !chosen.is_empty() && !busy && s.status.pending.is_none() {
-            let n = chosen.len();
-            let at = Rect::from_min_max(pos2(r.right() - 58.0, r.top() - 1.0), r.max + vec2(0.0, 1.0));
-            let row = egui::Layout::right_to_left(egui::Align::Center);
-            ui.scope_builder(UiBuilder::new().max_rect(at).layout(row), |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let tip = if n == 1 { "Descartar el archivo marcado".into() } else { format!("Descartar los {n} archivos marcados") };
-                if widgets::icon_btn(ui, Icon::Trash, &tip, false).clicked() {
-                    cmds.push(Cmd::Show(Box::new(discard_modal(chosen.clone()))));
-                }
-                let tip = if n == 1 { "Guardar en borrador el archivo marcado".into() } else { format!("Guardar en borrador los {n} archivos marcados") };
-                if s.status.head.is_some() && widgets::icon_btn(ui, Icon::Stash, &tip, false).clicked() {
-                    cmds.push(Cmd::Show(Box::new(Modal::Stash { name: String::new(), files: chosen })));
-                }
-            });
-        }
-        if resp.clicked() {
-            let paths: Vec<String> = shown.iter().map(|&i| s.status.files[i].path.clone()).collect();
-            s.set_included(paths.iter().map(String::as_str), all != Tri::On);
-        }
-    });
+    widgets::filter(ui, filter_id(), &mut s.changes.filter, "Filtrar archivos");
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), if merging { Sense::hover() } else { Sense::click() });
+    let n = s.status.files.len();
+    if merging {
+        let text = if n == 1 { "1 archivo".to_owned() } else { format!("{n} archivos") };
+        widgets::text_at(ui, r.left() + 14.0, r.center().y, &text, 12.0, REGULAR, p.dim, r.width());
+    } else {
+        summary(s, &shown, r, &resp, busy, cmds, ui);
+    }
 
     if shown.is_empty() && s.loaded {
         let r = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 90.0));
@@ -222,8 +216,7 @@ fn list(s: &mut Session, busy: bool, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
     let current = s.changes.selected.as_ref().and_then(|p| shown.iter().position(|&i| s.status.files[i].path == *p));
     keys(s, &shown, current, cmds, ui);
 
-    ui.spacing_mut().item_spacing.y = 0.0;
-    let mut area = egui::ScrollArea::vertical().id_salt(("cambios", s.id)).auto_shrink(false);
+    let mut area = egui::ScrollArea::vertical().id_salt(("cambios", s.id)).min_scrolled_height(0.0).auto_shrink(false);
     if std::mem::take(&mut s.changes.reveal) && let Some(row) = current {
         // Solo desplaza si la fila quedó fuera de la vista.
         let h = ui.available_height();
@@ -241,6 +234,48 @@ fn list(s: &mut Session, busy: bool, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
         }
     });
     s.changes.scroll = out.state.unclamped_offset().y;
+}
+
+/// Cuántos entran al commit, con la casilla de todos y lo que se hace en bloque.
+fn summary(s: &mut Session, shown: &[usize], r: Rect, resp: &egui::Response, busy: bool, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
+    let p = pal(ui);
+    let states: Vec<Tri> = shown.iter().map(|&i| s.state_of(&s.status.files[i])).collect();
+    let all = if !states.is_empty() && states.iter().all(|t| *t == Tri::On) {
+        Tri::On
+    } else if states.iter().all(|t| *t == Tri::Off) {
+        Tri::Off
+    } else {
+        Tri::Some
+    };
+    widgets::label(resp, Role::CheckBox, "Incluir todos");
+    widgets::paint_check(ui, pos2(r.left() + 22.0, r.center().y), 15.0, all, resp.hovered());
+    let (n, inc) = (s.status.files.len(), s.included());
+    let text = match n {
+        1 => format!("{inc} de 1 archivo"),
+        _ => format!("{inc} de {n} archivos"),
+    };
+    widgets::text_at(ui, r.left() + 38.0, r.center().y, &text, 12.0, REGULAR, p.dim, r.width() - 110.0);
+    let chosen = s.chosen();
+    if !chosen.is_empty() && !busy {
+        let n = chosen.len();
+        let at = Rect::from_min_max(pos2(r.right() - 66.0, r.top()), pos2(r.right() - 8.0, r.bottom()));
+        let row = egui::Layout::right_to_left(egui::Align::Center);
+        ui.scope_builder(UiBuilder::new().max_rect(at).layout(row), |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let tip = if n == 1 { "Descartar el archivo marcado".into() } else { format!("Descartar los {n} archivos marcados") };
+            if widgets::icon_btn(ui, Icon::Trash, &tip, false).clicked() {
+                cmds.push(Cmd::Show(Box::new(discard_modal(chosen.clone()))));
+            }
+            let tip = if n == 1 { "Guardar en borrador el archivo marcado".into() } else { format!("Guardar en borrador los {n} archivos marcados") };
+            if s.status.head.is_some() && widgets::icon_btn(ui, Icon::Stash, &tip, false).clicked() {
+                cmds.push(Cmd::Show(Box::new(Modal::Stash { name: String::new(), files: chosen })));
+            }
+        });
+    }
+    if resp.clicked() {
+        let paths: Vec<String> = shown.iter().map(|&i| s.status.files[i].path.clone()).collect();
+        s.set_included(paths.iter().map(String::as_str), all != Tri::On);
+    }
 }
 
 fn keys(s: &mut Session, shown: &[usize], current: Option<usize>, cmds: &mut Vec<Cmd>, ui: &Ui) {
@@ -287,7 +322,7 @@ fn row(s: &mut Session, shown: &[usize], n: usize, busy: bool, cmds: &mut Vec<Cm
     let y = rect.center().y;
 
     let state = s.state_of(&f);
-    let cr = Rect::from_center_size(pos2(rect.left() + 20.0, y), vec2(24.0, ROW));
+    let cr = Rect::from_center_size(pos2(rect.left() + 22.0, y), vec2(28.0, ROW));
     let cresp = ui.interact(cr, resp.id.with("incluir"), Sense::click());
     let merging = s.status.pending.is_some();
     if merging {
@@ -308,7 +343,7 @@ fn row(s: &mut Session, shown: &[usize], n: usize, busy: bool, cmds: &mut Vec<Cm
     if !merging || f.kind != FileKind::Conflicted {
         ui.painter().text(pos2(bx, y), egui::Align2::CENTER_CENTER, letter, egui::FontId::proportional(11.5), color);
     }
-    let x = rect.left() + 37.0;
+    let x = rect.left() + 38.0;
     let max = bx - 12.0 - x;
     let tone = if state == Tri::Off { p.dim } else { p.text };
     let end = widgets::text_at(ui, x, y, name, 13.0, 460.0, tone, max);
@@ -437,55 +472,31 @@ pub fn discard_modal(files: Vec<FileChange>) -> Modal {
     Modal::confirm("Descartar cambios", &body, "Descartar", Cmd::Discard(files))
 }
 
-fn commit_box(s: &mut Session, busy: bool, ai: Option<Writer>, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
+fn commit_box(s: &mut Session, busy: bool, ai: Option<Writer>, short: bool, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
     let p = pal(ui);
-    ui.spacing_mut().item_spacing.y = 7.0;
-    let len = s.draft.summary.chars().count();
+    ui.spacing_mut().item_spacing.y = 8.0;
     let writing = s.writing.is_some();
-    let sum = ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let room = if ai.is_some() || writing { 32.0 } else { 0.0 };
-        let waiting = format!("{} está escribiendo…", ai.unwrap_or_default().name());
-        let sum = ui.add_enabled(
-            !writing,
-            egui::TextEdit::singleline(&mut s.draft.summary)
-                .id(Id::unique("resumen"))
-                .hint_text(if writing { waiting.as_str() } else { "Resumen del commit" })
-                .desired_width(ui.available_width() - room)
-                .margin(Margin { left: 9, right: if len > 50 { 34 } else { 9 }, top: 7, bottom: 7 }),
-        );
-        widgets::name_field(ui, &sum, "Resumen del commit");
-        if writing {
-            if widgets::icon_btn(ui, Icon::Close, "Dejar de escribir", false).clicked() {
-                cmds.push(Cmd::CancelWrite);
-            }
-        } else if let Some(by) = ai {
-            let can = can_write(s);
-            let b = ui.add_enabled_ui(can, |ui| widgets::icon_btn(ui, Icon::Spark, "Generar mensaje", false)).inner;
-            if b.on_hover_text(format!("{} {}", by.name(), by.terms())).on_disabled_hover_text("Marca algún archivo para generar el mensaje").clicked() {
-                cmds.push(Cmd::Write);
-            }
-        }
-        sum
-    });
-    let sum = sum.inner;
-    if len > 50 {
-        // Pasado de 72 la mayoría de herramientas corta el título.
-        let c = if len > 72 { p.del } else { p.faint };
-        let at = sum.rect.right_center() - vec2(9.0, 0.0);
-        ui.painter().text(at, egui::Align2::RIGHT_CENTER, len, egui::FontId::proportional(11.0), c);
-    }
-    egui::ScrollArea::vertical().id_salt("cuerpo").max_height(120.0).show(ui, |ui| {
-        let body = ui.add_enabled(
-            !writing,
-            egui::TextEdit::multiline(&mut s.draft.body)
-                .id(Id::unique("descripción"))
-                .hint_text("Descripción (opcional)")
-                .desired_rows(3)
-                .desired_width(f32::INFINITY)
-                .margin(Margin::symmetric(9, 7)),
-        );
-        widgets::name_field(ui, &body, "Descripción");
+    let (title, text) = (Id::unique("resumen"), Id::unique("descripción"));
+    let on = ui.memory(|m| m.focused()).is_some_and(|f| f == title || f == text);
+    let edge = if on { p.accent.gamma_multiply(0.7) } else { p.line };
+    // Resumen y descripción son un solo mensaje: van en una sola caja.
+    Frame::new().fill(p.panel).stroke(Stroke::new(1.0, edge)).corner_radius(9.0).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        summary_field(s, title, ai, cmds, ui);
+        let y = ui.cursor().top();
+        ui.painter().hline(ui.max_rect().x_range().shrink(10.0), y, Stroke::new(1.0, p.line));
+        egui::ScrollArea::vertical().id_salt("cuerpo").max_height(if short { 60.0 } else { 120.0 }).show(ui, |ui| {
+            let body = ui.add_enabled(
+                !writing,
+                egui::TextEdit::multiline(&mut s.draft.body)
+                    .id(text)
+                    .hint_text("Descripción (opcional)")
+                    .desired_rows(if short { 1 } else { 3 })
+                    .desired_width(f32::INFINITY)
+                    .frame(Frame::new().inner_margin(Margin::symmetric(11, 8))),
+            );
+            widgets::name_field(ui, &body, "Descripción");
+        });
     });
     if s.status.head.is_some() {
         let mut amend = s.draft.amend;
@@ -510,10 +521,48 @@ fn commit_box(s: &mut Session, busy: bool, ai: Option<Writer>, cmds: &mut Vec<Cm
         _ => what,
     };
     let ready = can_commit(s, busy);
-    let btn = Btn::new(&text).kind(Kind::Primary).width(ui.available_width()).height(32.0).enabled(ready);
+    let btn = Btn::new(&text).kind(Kind::Primary).width(ui.available_width()).height(34.0).enabled(ready);
     if btn.show(ui).on_hover_text(if ready { "⌘ Intro" } else { missing(s) }).clicked() {
         cmds.push(Cmd::Commit);
     }
+}
+
+/// El título del commit, con el botón que lo escribe por ti.
+fn summary_field(s: &mut Session, id: Id, ai: Option<Writer>, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
+    let p = pal(ui);
+    let len = s.draft.summary.chars().count();
+    let writing = s.writing.is_some();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let room = if ai.is_some() || writing { 33.0 } else { 0.0 };
+        let waiting = format!("{} está escribiendo…", ai.unwrap_or_default().name());
+        let sum = ui.add_enabled(
+            !writing,
+            egui::TextEdit::singleline(&mut s.draft.summary)
+                .id(id)
+                .hint_text(if writing { waiting.as_str() } else { "Resumen del commit" })
+                .desired_width(ui.available_width() - room)
+                .frame(Frame::new().inner_margin(Margin { left: 11, right: if len > 50 { 32 } else { 6 }, top: 9, bottom: 9 })),
+        );
+        widgets::name_field(ui, &sum, "Resumen del commit");
+        if len > 50 {
+            // Pasado de 72 la mayoría de herramientas corta el título.
+            let c = if len > 72 { p.del } else { p.faint };
+            let at = sum.rect.right_center() - vec2(6.0, 0.0);
+            ui.painter().text(at, egui::Align2::RIGHT_CENTER, len, egui::FontId::proportional(11.0), c);
+        }
+        if writing {
+            if widgets::icon_btn(ui, Icon::Close, "Dejar de escribir", false).clicked() {
+                cmds.push(Cmd::CancelWrite);
+            }
+        } else if let Some(by) = ai {
+            let can = can_write(s);
+            let b = ui.add_enabled_ui(can, |ui| widgets::icon_btn(ui, Icon::Spark, "Generar mensaje", false)).inner;
+            if b.on_hover_text(format!("{} {}", by.name(), by.terms())).on_disabled_hover_text("Marca algún archivo para generar el mensaje").clicked() {
+                cmds.push(Cmd::Write);
+            }
+        }
+    });
 }
 
 fn diff_side(
@@ -529,7 +578,8 @@ fn diff_side(
     header(ui, &f.path, f.orig.as_deref(), Some(f.kind), &s.changes.pane, split, opts, cmds);
     if f.kind == FileKind::Conflicted {
         let left = s.status.unresolved.contains(&f.path);
-        Frame::new().fill(p.select).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+        let gap = std::mem::take(&mut ui.spacing_mut().item_spacing.y);
+        Frame::new().fill(p.select).inner_margin(Margin::symmetric(14, 8)).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.label(if left { "Las dos ramas cambiaron este archivo." } else { "Resuelto: quedará como se ve aquí." });
@@ -544,6 +594,7 @@ fn diff_side(
                 }
             });
         });
+        ui.spacing_mut().item_spacing.y = gap;
     }
     if f.submodule {
         let r = ui.available_rect_before_wrap();
@@ -604,9 +655,11 @@ pub fn header(
     cmds: &mut Vec<Cmd>,
 ) {
     let p = pal(ui);
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
+    // El diff empieza justo debajo de la línea.
+    let gap = std::mem::take(&mut ui.spacing_mut().item_spacing.y);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
     ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, p.line));
-    let inner = rect.shrink2(vec2(12.0, 0.0));
+    let inner = rect.shrink2(vec2(14.0, 0.0));
     let mut left = 0.0;
     ui.scope_builder(UiBuilder::new().max_rect(inner).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
@@ -660,6 +713,7 @@ pub fn header(
     }
     let sub = orig.map_or_else(|| dir.to_owned(), |o| format!("antes {o}"));
     widgets::text_at(ui, x + 8.0, y, &sub, 12.0, REGULAR, p.faint, max - (x - inner.left()) - 8.0);
+    ui.spacing_mut().item_spacing.y = gap;
 }
 
 /// Resuelve los casos sin texto que mostrar; si hay diff, lo devuelve.

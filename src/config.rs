@@ -46,8 +46,6 @@ pub struct Config {
     pub repos: Vec<Repo>,
     /// Los últimos que se abrieron, el más nuevo primero.
     pub recent: Vec<PathBuf>,
-    /// El panel lateral muestra repositorios en vez de ramas.
-    pub side_repos: bool,
     /// Grupos cerrados de la lista de repositorios.
     pub closed_groups: Vec<String>,
     pub current: Option<PathBuf>,
@@ -81,7 +79,6 @@ impl Default for Config {
         Self {
             repos: Vec::new(),
             recent: Vec::new(),
-            side_repos: true,
             closed_groups: Vec::new(),
             current: None,
             theme: Theme::System,

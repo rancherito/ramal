@@ -42,10 +42,10 @@ pub fn group(ui: &mut Ui, title: &str, n: usize, open: bool, height: f32) -> (Re
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
     label(&resp, Role::DisclosureTriangle, title);
     let y = rect.center().y + 2.0;
-    icons::draw(ui.painter(), pos2(rect.left() + 17.0, y), 9.0, if open { Icon::Down } else { Icon::Right }, p.faint);
+    icons::draw(ui.painter(), pos2(rect.left() + 22.0, y + 1.0), 9.0, if open { Icon::Down } else { Icon::Right }, p.faint);
     let c = if resp.hovered() { p.text } else { p.dim };
-    let x = text_at(ui, rect.left() + 27.0, y, title, 12.0, SEMIBOLD, c, rect.width() - 80.0);
-    text_at(ui, x + 6.0, y, &n.to_string(), 11.0, REGULAR, p.faint, 40.0);
+    let x = text_at(ui, rect.left() + 38.0, y, title, 11.5, SEMIBOLD, c, rect.width() - 90.0);
+    text_at(ui, x + 6.0, y, &n.to_string(), 11.5, REGULAR, p.faint, 40.0);
     (rect, resp)
 }
 
@@ -177,12 +177,13 @@ pub enum Tri {
 pub fn paint_check(ui: &Ui, center: Pos2, size: f32, state: Tri, hot: bool) {
     let p = pal(ui);
     let r = Rect::from_center_size(center, vec2(size, size));
+    // Una lista entera marcada no debe competir con la acción principal.
     let on = state != Tri::Off;
-    let line = if on { p.accent } else if hot { p.dim } else { p.faint };
-    ui.painter().rect(r, 4.0, if on { p.accent } else { p.bg }, Stroke::new(1.2, line), StrokeKind::Inside);
+    let line = if on { p.accent.gamma_multiply(0.6) } else if hot { p.dim } else { p.faint };
+    ui.painter().rect(r, 4.0, if on { p.select } else { p.bg }, Stroke::new(1.0, line), StrokeKind::Inside);
     match state {
-        Tri::On => icons::draw(ui.painter(), center, size * 0.8, Icon::Check, p.on_accent),
-        Tri::Some => icons::draw(ui.painter(), center, size * 0.8, Icon::Dash, p.on_accent),
+        Tri::On => icons::draw(ui.painter(), center, size * 0.76, Icon::Check, p.accent_text),
+        Tri::Some => icons::draw(ui.painter(), center, size * 0.76, Icon::Dash, p.accent_text),
         Tri::Off => {}
     }
 }
@@ -201,6 +202,12 @@ pub fn check(ui: &mut Ui, on: &mut bool, text: &str) -> Response {
     paint_check(ui, pos2(rect.left() + 8.0, rect.center().y), 15.0, if *on { Tri::On } else { Tri::Off }, resp.hovered());
     ui.painter().galley(pos2(rect.left() + 24.0, rect.center().y - g.size().y / 2.0), g, p.text);
     resp
+}
+
+/// Fila señalada con el teclado. No se confunde con la que está abierta.
+pub fn cursor(ui: &Ui, r: Rect) {
+    let p = pal(ui);
+    ui.painter().rect(r, 6.0, Color32::TRANSPARENT, Stroke::new(1.0, p.accent.gamma_multiply(0.7)), StrokeKind::Inside);
 }
 
 /// Selector de opciones en una sola pieza.
@@ -242,6 +249,39 @@ pub fn segmented(ui: &mut Ui, id: &str, current: usize, items: &[(&str, Option<u
     out
 }
 
+/// Pestañas a todo el ancho, con la elegida subrayada.
+pub fn tabs(ui: &mut Ui, id: &str, current: usize, items: &[(&str, Option<usize>)]) -> Option<usize> {
+    let p = pal(ui);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+    ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, p.line));
+    let w = rect.width() / items.len() as f32;
+    let mut out = None;
+    for (i, (text, n)) in items.iter().enumerate() {
+        let r = Rect::from_min_size(pos2(rect.left() + w * i as f32, rect.top()), vec2(w, rect.height()));
+        let resp = ui.interact(r, ui.scope_id().with((id, i)), Sense::click());
+        resp.widget_info(|| WidgetInfo::selected(Role::Tab, true, i == current, *text));
+        let on = i == current;
+        let color = if on || resp.hovered() || resp.has_focus() { p.text } else { p.dim };
+        let mut job = LayoutJob::single_section((*text).to_owned(), theme::fmt(13.0, if on { SEMIBOLD } else { 460.0 }, color));
+        if let Some(n) = n.filter(|n| *n > 0) {
+            let small = theme::fmt(11.5, 520.0, p.faint);
+            job.append(&n.to_string(), 6.0, egui::TextFormat { valign: egui::Align::Center, ..small });
+        }
+        let g = ui.painter().layout_job(job);
+        let size = g.size();
+        ui.painter().galley(r.center() - size / 2.0, g, color);
+        if on {
+            let half = size.x / 2.0 + 6.0;
+            let bar = Rect::from_min_max(pos2(r.center().x - half, r.bottom() - 2.0), pos2(r.center().x + half, r.bottom()));
+            ui.painter().rect_filled(bar, 1.0, p.accent);
+        }
+        if resp.clicked() {
+            out = Some(i);
+        }
+    }
+    out
+}
+
 pub fn chip(ui: &Ui, x: f32, y: f32, text: &str, color: Color32, max: f32) -> f32 {
     if max < 30.0 {
         return x;
@@ -270,6 +310,34 @@ pub fn search(ui: &mut Ui, id: egui::Id, text: &mut String, hint: &str) -> Respo
     );
     name_field(ui, &r, hint);
     icons::draw(ui.painter(), pos2(r.rect.left() + 13.0, r.rect.center().y), 12.0, Icon::Search, p.faint);
+    clearable(ui, r, id, text)
+}
+
+/// Filtro de una lista: una fila más de ella, sin caja.
+pub fn filter(ui: &mut Ui, id: egui::Id, text: &mut String, hint: &str) -> Response {
+    let p = pal(ui);
+    let r = ui.add(
+        egui::TextEdit::singleline(text)
+            .id(id)
+            .hint_text(hint.to_owned())
+            .desired_width(f32::INFINITY)
+            .frame(egui::Frame::new().inner_margin(egui::Margin { left: 38, right: 34, top: 11, bottom: 11 })),
+    );
+    name_field(ui, &r, hint);
+    let color = if r.has_focus() { p.accent_text } else { p.faint };
+    icons::draw(ui.painter(), pos2(r.rect.left() + 22.0, r.rect.center().y), 13.0, Icon::Search, color);
+    ui.painter().hline(r.rect.x_range(), r.rect.bottom() - 0.5, Stroke::new(1.0, p.line));
+    clearable(ui, r, id, text)
+}
+
+/// Márgenes de la barra de acciones al pie de una lista.
+pub fn foot() -> egui::Frame {
+    egui::Frame::new().inner_margin(egui::Margin { left: 9, right: 9, top: 8, bottom: 8 })
+}
+
+/// Agrega a un campo el botón de borrar lo escrito.
+fn clearable(ui: &Ui, r: Response, id: egui::Id, text: &mut String) -> Response {
+    let p = pal(ui);
     if text.is_empty() {
         return r;
     }

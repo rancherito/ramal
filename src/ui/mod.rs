@@ -1,5 +1,6 @@
 //! Aplicación: estado global, comandos y eventos.
 
+pub mod branches;
 pub mod changes;
 pub mod diffview;
 pub mod history;
@@ -116,7 +117,6 @@ pub enum Cmd {
     AddRepos(Vec<PathBuf>),
     SetAlias(PathBuf, String),
     Pin(PathBuf, bool),
-    SideRepos(bool),
     ReloadRepos,
     /// Clic en el repositorio que ya está abierto.
     Touch,
@@ -175,7 +175,11 @@ pub struct App {
     focused: bool,
     pub repos: HashMap<PathBuf, Known>,
     repos_at: Option<Instant>,
-    pub repo_filter: String,
+    /// Filtro y teclado de la lista desplegada.
+    pub picker: palette::Picker,
+    /// Dónde están los botones que despliegan los repositorios y las ramas.
+    pub repo_at: egui::Rect,
+    pub branch_at: egui::Rect,
     pub only_pending: bool,
     pub fetch_all: Option<FetchAll>,
     /// Por carpeta de git: dos worktrees comparten la misma.
@@ -189,9 +193,8 @@ pub struct App {
     /// Al cerrar la ventana se oculta en vez de terminar. Lo activa `main`.
     pub resident: bool,
     menu: Option<bool>,
-    /// La ventana es angosta: el panel lateral se guarda para dejarle sitio al diff.
-    narrow: bool,
-    peek: bool,
+    /// Si la ventana ya tiene la barra de título alta.
+    tall: Option<bool>,
     splash: Option<splash::Splash>,
     /// Hay una instalación de GitHub Desktop de la que importar.
     pub desktop: bool,
@@ -222,7 +225,9 @@ impl App {
             focused: true,
             repos: HashMap::new(),
             repos_at: None,
-            repo_filter: String::new(),
+            picker: Default::default(),
+            repo_at: egui::Rect::ZERO,
+            branch_at: egui::Rect::ZERO,
             only_pending: false,
             fetch_all: None,
             quiet: HashMap::new(),
@@ -233,8 +238,7 @@ impl App {
             badge: 0,
             resident: false,
             menu: None,
-            narrow: false,
-            peek: false,
+            tall: None,
             splash: None,
             desktop: repos::has_desktop(),
             accounts: None,
@@ -300,7 +304,9 @@ impl App {
 
     fn opened(&mut self, info: RepoInfo) {
         let mut tab = Tab::Changes;
-        self.peek = false;
+        if self.palette.as_ref().is_some_and(|p| p.scope != palette::Scope::All) {
+            self.palette = None;
+        }
         if let Some(s) = self.session.take() {
             tab = s.tab;
             self.drafts.insert(s.info.root.clone(), s.draft);
@@ -773,7 +779,7 @@ impl App {
 
     /// Un filtro puesto escondería el repositorio recién agregado.
     fn show_new(&mut self) {
-        self.repo_filter.clear();
+        self.picker.query.clear();
         self.only_pending = false;
         self.load_repos();
     }
@@ -785,8 +791,11 @@ impl App {
             1 => "1 repositorio agregado".into(),
             _ => format!("{n} repositorios agregados"),
         });
-        self.cfg.side_repos = true;
-        self.cfg.sidebar = true;
+        // Lo recién agregado queda a la vista.
+        if n > 0 && self.session.is_some() {
+            self.picker = palette::Picker::default();
+            self.palette = Some(palette::State::list(palette::Scope::Repos));
+        }
         if let Some(s) = &mut self.session {
             s.name = self.cfg.label(&s.info.root);
         }
@@ -873,6 +882,10 @@ impl App {
                 self.refresh(true);
             }
             Cmd::Tab(t) => {
+                // La lista vive en el panel lateral.
+                if !self.cfg.sidebar {
+                    self.run(ctx, Cmd::ToggleSidebar);
+                }
                 if let Some(s) = &mut self.session {
                     // Lo que sonaba deja de estar a la vista.
                     s.changes.pane.hush();
@@ -1108,7 +1121,13 @@ impl App {
                 }
                 self.modal = Some(*m);
             }
-            Cmd::Palette(scope) => self.palette = Some(palette::State::new(self, scope)),
+            // Repetir el atajo la cierra.
+            Cmd::Palette(scope) if self.palette.as_ref().is_some_and(|p| p.scope == scope) => self.palette = None,
+            Cmd::Palette(palette::Scope::All) => self.palette = Some(palette::State::all(self)),
+            Cmd::Palette(scope) => {
+                self.picker = palette::Picker::open();
+                self.palette = Some(palette::State::list(scope));
+            }
             Cmd::OpenUrl(u) => ctx.open_url(egui::OpenUrl::new_tab(u)),
             Cmd::OpenEditor(rel) => {
                 let p = rel.map_or_else(|| self.root(), |r| self.root().join(r));
@@ -1122,7 +1141,6 @@ impl App {
                 ctx.copy_text(t);
                 self.toast("Copiado");
             }
-            Cmd::ToggleSidebar if self.narrow => self.peek = !self.peek,
             Cmd::ToggleSidebar => {
                 self.cfg.sidebar = !self.cfg.sidebar;
                 self.cfg.save();
@@ -1150,10 +1168,6 @@ impl App {
                 }
             }
             Cmd::Pin(p, on) => self.cfg.update_repo(&p, |r| r.pinned = on),
-            Cmd::SideRepos(on) => {
-                self.cfg.side_repos = on;
-                self.cfg.save();
-            }
             Cmd::ReloadRepos => self.load_repos(),
             Cmd::Touch => {
                 if let Some(s) = &mut self.session {
@@ -1270,6 +1284,11 @@ impl App {
             self.menu = Some(stay);
             desktop::menu(stay);
         }
+        let tall = !ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        if self.tall != Some(tall) {
+            self.tall = Some(tall);
+            desktop::tall_title(tall);
+        }
         if stay && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.hide(ctx);
@@ -1304,6 +1323,13 @@ impl App {
         if hit(C, Key::K) {
             self.cmds.push(Cmd::Palette(palette::Scope::All));
         }
+        if open && self.modal.is_none() {
+            for (m, k, scope) in [(C, Key::T, palette::Scope::Repos), (CS, Key::B, palette::Scope::Branches)] {
+                if hit(m, k) {
+                    self.cmds.push(Cmd::Palette(scope));
+                }
+            }
+        }
         if blocked {
             return;
         }
@@ -1316,22 +1342,22 @@ impl App {
         if hit(C, Key::Slash) {
             self.modal = Some(Modal::Shortcuts);
         }
-        if hit(C, Key::F) {
+        if hit(C, Key::F) || !open && hit(C, Key::T) {
+            self.cfg.sidebar = true;
             let id = match self.session.as_ref().map(|s| s.tab) {
-                Some(Tab::Changes) => changes::filter_id(),
-                Some(Tab::History) => history::filter_id(),
-                _ => repolist::filter_id(),
+                Some(Tab::Changes) => Some(changes::filter_id()),
+                Some(Tab::History) => Some(history::filter_id()),
+                Some(Tab::Incoming) => None,
+                None => Some(repolist::filter_id()),
             };
-            ctx.memory_mut(|m| m.request_focus(id));
-        }
-        if hit(C, Key::T) {
-            self.cmds.push(Cmd::Palette(palette::Scope::Repos));
+            if let Some(id) = id {
+                ctx.memory_mut(|m| m.request_focus(id));
+            }
         }
         if !open {
             return;
         }
         for (m, k, c) in [
-            (CS, Key::B, Cmd::Palette(palette::Scope::Branches)),
             (CS, Key::N, Cmd::Show(Box::new(Modal::NewBranch { name: String::new(), from: None }))),
             (CS, Key::P, Cmd::Push { force: false }),
             (CS, Key::L, Cmd::Pull),
@@ -1356,62 +1382,28 @@ impl App {
 
     // ------------------------------------------------------------- pintado
 
-    /// Si el panel lateral ocupa su sitio, y no solo flota encima.
-    pub fn side(&self) -> bool {
-        self.cfg.sidebar && !self.narrow
-    }
-
-    /// En una ventana angosta el panel se abre sobre el contenido, sin aplastarlo.
-    fn floating_side(&mut self, ctx: &egui::Context, full: egui::Rect) {
-        let p = if ctx.global_style().visuals.dark_mode { &theme::DARK } else { &theme::LIGHT };
-        let rect = egui::Rect::from_min_size(full.min, egui::vec2(272.0, full.height()));
-        let area = egui::Area::new(egui::Id::unique("lateral flotante")).fixed_pos(full.min).order(egui::Order::Middle);
-        area.show(ctx, |ui| {
-            ui.set_min_size(full.size());
-            // El velo recibe el clic de fuera: cierra el panel sin pulsar lo que hay debajo.
-            let away = ui.interact(full, ui.scope_id().with("fuera"), egui::Sense::click_and_drag());
-            ui.painter().rect_filled(full, 0.0, egui::Color32::from_black_alpha(90));
-            ui.painter().rect_filled(rect, 0.0, p.bg);
-            ui.painter().vline(rect.right(), rect.y_range(), egui::Stroke::new(1.0, p.line));
-            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| sidebar::show(self, ui));
-            if away.clicked() {
-                self.peek = false;
-            }
-        });
-    }
-
     pub fn draw(&mut self, ui: &mut Ui) {
         let p = pal(ui);
         let empty = self.session.is_none();
-        self.narrow = !empty && ui.max_rect().width() < 900.0;
-        if self.cfg.sidebar && !self.narrow && !(empty && self.cfg.repos.is_empty()) {
-            Panel::left("lateral")
-                .resizable(true)
-                .default_size(272.0)
-                .size_range(200.0..=440.0)
-                .frame(Frame::new().fill(p.bg))
-                .show(ui, |ui| sidebar::show(self, ui));
-        }
-        if empty {
-            let fill = if self.cfg.repos.is_empty() { p.bg } else { p.panel };
-            CentralPanel::default().frame(Frame::new().fill(fill)).show(ui, |ui| topbar::welcome(self, ui));
-        } else {
-            Panel::top("barra")
-                .exact_size(48.0)
-                .frame(Frame::new().fill(p.panel))
-                .show(ui, |ui| topbar::show(self, ui));
-            CentralPanel::default().frame(Frame::new().fill(p.panel)).show(ui, |ui| {
-                match self.session.as_ref().map(|s| s.tab) {
-                    Some(Tab::Changes) => changes::show(self, ui),
-                    Some(Tab::History | Tab::Incoming) => history::show(self, ui),
-                    None => {}
-                }
-            });
+        // Recién instalado no hay nada que elegir: solo la bienvenida.
+        let fresh = empty && self.cfg.repos.is_empty();
+        let frame = Frame::new().fill(p.bg);
+        let bar = (!fresh).then(|| Panel::top("barra").exact_size(topbar::HEIGHT).frame(frame).show(ui, |_| {}).response.rect);
+        let side = (self.cfg.sidebar && !fresh).then(|| {
+            let panel = Panel::left("lateral").resizable(true).default_size(330.0).size_range(290.0..=600.0).frame(frame);
+            panel.show(ui, |ui| sidebar::show(self, ui)).response.rect.right()
+        });
+        let fill = if fresh { p.bg } else { p.panel };
+        CentralPanel::default().frame(Frame::new().fill(fill)).show(ui, |ui| match self.session.as_ref().map(|s| s.tab) {
+            Some(Tab::Changes) => changes::show(self, ui),
+            Some(Tab::History | Tab::Incoming) => history::show(self, ui),
+            None => topbar::welcome(self, ui),
+        });
+        // Al final, cuando ya se sabe hasta dónde llega el panel lateral.
+        if let Some(bar) = bar {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(bar), |ui| topbar::show(self, side, ui));
         }
         let ctx = ui.ctx().clone();
-        if self.narrow && self.peek {
-            self.floating_side(&ctx, ui.max_rect());
-        }
         palette::show(self, &ctx);
         modals::show(self, &ctx);
         self.draw_toasts(&ctx);

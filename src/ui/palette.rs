@@ -1,13 +1,15 @@
 //! Buscador rápido (⌘K): repositorios, ramas y acciones en un solo lugar.
+//! Con una sola clase de cosas (⌘T, ⇧⌘B) se despliega como un panel bajo su
+//! botón, con la lista completa y todo lo que se puede hacer en ella.
 
 use super::icons::{self, Icon};
 use super::modals::Modal;
 use super::session::Tab;
 use super::theme::{SEMIBOLD, pal};
 use super::widgets;
-use super::{App, Cmd};
+use super::{App, Cmd, branches, repolist, topbar};
 use crate::repos::Summary;
-use egui::{Align2, Frame, Id, Key, Margin, Role, Sense, Stroke, pos2, vec2};
+use egui::{Align2, Color32, Frame, Id, Key, Margin, Popup, Rect, Role, Sense, Stroke, pos2, vec2};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -28,8 +30,77 @@ struct Entry {
     cmd: Cmd,
 }
 
+/// Tecla con la que se recorre una lista filtrable.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Nav {
+    Up,
+    Down,
+    Go,
+}
+
+/// Lo escrito en el filtro de una lista y la fila señalada con el teclado.
+#[derive(Default)]
+pub struct Picker {
+    pub query: String,
+    /// Posición entre las filas que se pueden elegir.
+    cursor: Option<usize>,
+    /// Recién abierta: se señala la fila que conviene, si la hay.
+    fresh: bool,
+    reveal: bool,
+}
+
+impl Picker {
+    pub fn open() -> Self {
+        Self { fresh: true, ..Self::default() }
+    }
+
+    /// Lo escrito cambió: se vuelve a la primera que coincide.
+    pub fn restart(&mut self) {
+        self.cursor = (!self.query.trim().is_empty()).then_some(0);
+        (self.fresh, self.reveal) = (false, true);
+    }
+
+    /// Toma la tecla antes que el campo de texto, y solo si se está escribiendo en él.
+    pub fn keys(&self, ctx: &egui::Context, filter: Id) -> Option<Nav> {
+        if ctx.memory(|m| m.focused()) != Some(filter) || Popup::is_any_open(ctx) {
+            return None;
+        }
+        let hit = |k| ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
+        [(Key::ArrowUp, Nav::Up), (Key::ArrowDown, Nav::Down), (Key::Enter, Nav::Go)].into_iter().find(|x| hit(x.0)).map(|x| x.1)
+    }
+
+    /// `stops`: filas que se pueden elegir. Devuelve la señalada y si se eligió.
+    pub fn walk(&mut self, key: Option<Nav>, stops: &[usize], first: impl Fn(usize) -> bool) -> (Option<usize>, bool) {
+        let n = stops.len();
+        if n == 0 {
+            return (None, false);
+        }
+        if std::mem::take(&mut self.fresh) {
+            self.cursor = stops.iter().position(|&r| first(r));
+            self.reveal = true;
+        }
+        let now = self.cursor.map(|c| c.min(n - 1));
+        self.cursor = match key {
+            Some(Nav::Down) => Some(now.map_or(0, |c| (c + 1) % n)),
+            Some(Nav::Up) => Some(now.map_or(n - 1, |c| (c + n - 1) % n)),
+            Some(Nav::Go) => Some(now.unwrap_or(0)),
+            None => now,
+        };
+        self.reveal |= key.is_some();
+        (self.cursor.map(|c| stops[c]), key == Some(Nav::Go))
+    }
+
+    /// Lleva la lista hasta la fila señalada cuando el teclado la movió.
+    pub fn scroll(&mut self, area: egui::ScrollArea, at: Option<usize>, row: f32) -> egui::ScrollArea {
+        match at.filter(|_| std::mem::take(&mut self.reveal)) {
+            Some(n) => area.vertical_scroll_offset(((n as f32 - 5.0) * row).max(0.0)),
+            None => area,
+        }
+    }
+}
+
 pub struct State {
-    scope: Scope,
+    pub scope: Scope,
     query: String,
     entries: Vec<Entry>,
     cursor: usize,
@@ -42,7 +113,11 @@ pub fn tilde(p: &Path) -> String {
 }
 
 impl State {
-    pub fn new(app: &App, scope: Scope) -> Self {
+    pub fn list(scope: Scope) -> Self {
+        Self { scope, query: String::new(), entries: Vec::new(), cursor: 0, fresh: true }
+    }
+
+    pub fn all(app: &App) -> Self {
         let show = |m: Modal| Cmd::Show(Box::new(m));
         let entry = |icon, text: String, hint: String, cmd| Entry { icon, text, hint, also: String::new(), mark: String::new(), cmd };
         let act = |icon, text: &str, keys: &str, cmd| entry(icon, text.to_owned(), keys.to_owned(), cmd);
@@ -71,7 +146,7 @@ impl State {
                 act(Icon::Folder, "Abrir terminal aquí", "", Cmd::Terminal),
             ]);
         }
-        let mut more = vec![
+        let more = vec![
             act(Icon::Folder, "Abrir carpeta…", "⌘O", Cmd::PickFolder),
             act(Icon::Pull, "Clonar repositorio…", "", show(Modal::clone_new(&app.cfg))),
             act(Icon::Plus, "Crear repositorio…", "", show(Modal::init_new(&app.cfg))),
@@ -100,18 +175,9 @@ impl State {
             })
             .collect();
 
-        let entries = match scope {
-            Scope::Branches => branches,
-            Scope::Repos => {
-                repos.append(&mut more);
-                repos
-            }
-            Scope::All => {
-                let old = repos.split_off(recent.min(4));
-                repos.into_iter().chain(actions).chain(branches).chain(more).chain(old).collect()
-            }
-        };
-        Self { scope, query: String::new(), entries, cursor: 0, fresh: true }
+        let old = repos.split_off(recent.min(4));
+        let entries = repos.into_iter().chain(actions).chain(branches).chain(more).chain(old).collect();
+        Self { entries, ..Self::list(Scope::All) }
     }
 
     fn matches(&self) -> Vec<usize> {
@@ -158,8 +224,69 @@ fn score(q: &str, text: &str) -> Option<i32> {
     Some(total * 8 - (text.len() as i32).min(64) / 8)
 }
 
+/// Lo que se hace sin salir de la lista; lo demás la cierra.
+fn stays(c: &Cmd) -> bool {
+    match c {
+        Cmd::SaveConfig | Cmd::FetchAll | Cmd::CancelFetchAll | Cmd::ImportDesktop => true,
+        Cmd::Pin(..) | Cmd::Forget(_) | Cmd::CopyText(_) => true,
+        Cmd::Show(m) => matches!(**m, Modal::Alias { .. }),
+        _ => false,
+    }
+}
+
+/// Lista que cuelga de la barra: la de repositorios cubre justo el panel lateral.
+fn drawer(app: &mut App, mut st: State, ctx: &egui::Context) {
+    let repos = st.scope == Scope::Repos;
+    let filter = if repos { repolist::filter_id() } else { branches::filter_id() };
+    // Un diálogo o un menú encima se queda con el teclado y con los clics.
+    let free = app.modal.is_none() && !Popup::is_any_open(ctx);
+    let esc = free && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+    let p = if ctx.global_style().visuals.dark_mode { &super::theme::DARK } else { &super::theme::LIGHT };
+    let screen = ctx.content_rect();
+    let top = screen.top() + topbar::HEIGHT;
+    let from = if repos { app.repo_at } else { app.branch_at };
+    let left = if repos && app.cfg.sidebar { screen.left() } else { from.left() };
+    let w = (from.right() - left).max(320.0).min(screen.width());
+    let body = Rect::from_min_size(pos2(left.min(screen.right() - w), top), vec2(w, screen.bottom() - top));
+    // El velo deja fuera la barra: el botón y su lista se leen juntos.
+    let veil = egui::LayerId::new(egui::Order::Middle, Id::unique("velo"));
+    ctx.layer_painter(veil).rect_filled(screen.with_min_y(top), 0.0, Color32::from_black_alpha(if ctx.global_style().visuals.dark_mode { 100 } else { 45 }));
+
+    let before = app.cmds.len();
+    let id = Id::unique("lista desplegada");
+    let area = egui::Modal::default_area(id).anchor(Align2::LEFT_TOP, body.min - screen.min);
+    let look = Frame::new().fill(p.panel);
+    let modal = egui::Modal::new(id).area(area).frame(look).backdrop_color(Color32::TRANSPARENT).show(ctx, |ui| {
+        ui.set_width(body.width());
+        ui.set_height(body.height());
+        let edge = Stroke::new(1.0, p.line);
+        ui.painter().vline(body.right() - 0.5, body.y_range(), edge);
+        if body.left() > screen.left() {
+            ui.painter().vline(body.left() + 0.5, body.y_range(), edge);
+        }
+        if repos { repolist::show(app, ui) } else { branches::show(app, ui) }
+    });
+    // Escribir siempre filtra, también después de pulsar algo en la lista.
+    if std::mem::take(&mut st.fresh) || free && ctx.memory(|m| m.focused().is_none()) {
+        ctx.memory_mut(|m| m.request_focus(filter));
+    }
+    let left = app.cmds[before..].iter().any(|c| !stays(c));
+    let away = free && modal.backdrop_response.clicked();
+    // Un clic en el otro botón pasa directo a su lista.
+    let (other, scope) = if repos { (app.branch_at, Scope::Branches) } else { (app.repo_at, Scope::Repos) };
+    if away && modal.backdrop_response.interact_pointer_pos().is_some_and(|c| other.contains(c)) {
+        app.cmds.push(Cmd::Palette(scope));
+    }
+    if !left && !esc && !away {
+        app.palette = Some(st);
+    }
+}
+
 pub fn show(app: &mut App, ctx: &egui::Context) {
     let Some(mut st) = app.palette.take() else { return };
+    if st.scope != Scope::All {
+        return drawer(app, st, ctx);
+    }
     let found = st.matches();
     let (up, down, enter, esc) = ctx.input_mut(|i| {
         (
@@ -184,12 +311,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let modal = egui::Modal::new(Id::unique("paleta")).area(area).frame(frame(ctx, 8)).show(ctx, |ui| {
         let p = pal(ui);
         ui.set_width(520.0f32.min(ui.ctx().content_rect().width() - 40.0));
-        let hint = match st.scope {
-            Scope::All => "Rama, repositorio o acción",
-            Scope::Repos => "Cambiar de repositorio",
-            Scope::Branches => "Cambiar de rama",
-        };
-        let r = widgets::search(ui, Id::unique("consulta de paleta"), &mut st.query, hint);
+        let r = widgets::search(ui, Id::unique("consulta de paleta"), &mut st.query, "Rama, repositorio o acción");
         if std::mem::take(&mut st.fresh) {
             r.request_focus();
         }
@@ -255,6 +377,25 @@ pub fn frame(ctx: &egui::Context, margin: i8) -> Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn walks_only_the_rows_that_can_be_chosen() {
+        // Las filas 0 y 3 son títulos de grupo.
+        let stops = [1, 2, 4];
+        let mut p = Picker::open();
+        assert_eq!(p.walk(None, &stops, |r| r == 2), (Some(2), false), "al abrir señala la que conviene");
+        assert_eq!(p.walk(Some(Nav::Down), &stops, |_| true), (Some(4), false));
+        assert_eq!(p.walk(Some(Nav::Down), &stops, |_| true), (Some(1), false), "da la vuelta");
+        assert_eq!(p.walk(Some(Nav::Up), &stops, |_| true), (Some(4), false));
+        assert_eq!(p.walk(Some(Nav::Go), &stops[..1], |_| true), (Some(1), true), "la lista se acortó");
+        p.query = "x".into();
+        p.restart();
+        assert_eq!(p.walk(None, &stops, |_| false), (Some(1), false));
+        assert_eq!(p.walk(Some(Nav::Go), &[], |_| true), (None, false), "sin coincidencias no elige nada");
+        p.query.clear();
+        p.restart();
+        assert_eq!(p.walk(None, &stops, |_| true), (None, false));
+    }
 
     #[test]
     fn ranks_prefix_and_words_first() {

@@ -1,16 +1,17 @@
-//! Lista de repositorios del panel lateral: todos a la vista, con su estado.
+//! Lista de repositorios, con su estado. Se despliega desde el repositorio
+//! abierto; sin ninguno, ocupa el panel lateral.
 
-use super::icons::Icon;
+use super::icons::{self, Icon};
 use super::modals::Modal;
 use super::palette::tilde;
 use super::theme::{REGULAR, SEMIBOLD, pal};
 use super::widgets::{self, Btn, Kind};
 use super::{App, Cmd, Tool};
 use crate::repos::Summary;
-use egui::{Id, Key, Popup, Rect, Role, Sense, Ui, pos2, vec2};
+use egui::{Id, Popup, Rect, Role, Sense, Ui, pos2, vec2};
 use std::collections::BTreeMap;
 
-const ROW: f32 = 27.0;
+const ROW: f32 = 29.0;
 const RECENT: usize = 5;
 
 /// Un dueño con más que esto se reparte por el comienzo del nombre.
@@ -56,7 +57,7 @@ fn pending(app: &App, i: usize) -> bool {
 
 fn rows(app: &App) -> Vec<Row> {
     let repos = &app.cfg.repos;
-    let q = app.repo_filter.trim().to_lowercase();
+    let q = app.picker.query.trim().to_lowercase();
     if !q.is_empty() || app.only_pending {
         return (0..repos.len())
             .filter(|&i| matches(app, i, &q) && (!app.only_pending || pending(app, i)))
@@ -82,6 +83,10 @@ fn rows(app: &App) -> Vec<Row> {
     }
     let mut owners: BTreeMap<String, (String, Vec<usize>)> = BTreeMap::new();
     for (i, r) in repos.iter().enumerate() {
+        // Los fijados ya están arriba.
+        if r.pinned {
+            continue;
+        }
         let owner = app.repos.get(&r.path).and_then(|k| k.meta.owner.clone());
         // `~` ordena al final los que no tienen remoto.
         let key = owner.as_ref().map_or("~".to_owned(), |o| o.to_lowercase());
@@ -106,50 +111,43 @@ pub fn filter_id() -> Id {
     Id::unique("filtro de repositorios")
 }
 
+/// Cuántos repositorios, además del abierto, esperan algo.
+pub fn waiting(app: &App) -> usize {
+    let here = app.session.as_ref().map(|s| &s.info.root);
+    (0..app.cfg.repos.len()).filter(|&i| Some(&app.cfg.repos[i].path) != here && pending(app, i)).count()
+}
+
+pub fn switch_tip(app: &App) -> String {
+    let more = match (&app.fetch_all, waiting(app)) {
+        (Some(f), _) => format!("\nBuscando cambios en todos: {} de {}", f.done, f.total),
+        (_, 0) => String::new(),
+        (_, 1) => "\nOtro repositorio tiene algo pendiente".into(),
+        (_, n) => format!("\nOtros {n} repositorios tienen algo pendiente"),
+    };
+    format!("Cambiar de repositorio (⌘T){more}")
+}
+
 pub fn show(app: &mut App, ui: &mut Ui) {
     let p = pal(ui);
     let id = filter_id();
-    egui::Frame::new().inner_margin(egui::Margin { left: 8, right: 8, top: 0, bottom: 4 }).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let plus = widgets::icon_btn(ui, Icon::Plus, "Agregar repositorios", false);
-                Popup::menu(&plus).show(|ui| add_menu(app, ui));
-                let r = widgets::search(ui, id, &mut app.repo_filter, "Filtrar repositorios");
-                if r.lost_focus()
-                    && ui.input(|i| i.key_pressed(Key::Enter))
-                    && let Some(i) = rows(app).iter().find_map(|r| if let Row::Repo(i, _) = r { Some(*i) } else { None })
-                {
-                    app.cmds.push(Cmd::Open(app.cfg.repos[i].path.clone()));
-                }
-            });
-        });
-        ui.horizontal(|ui| {
-            let n = (0..app.cfg.repos.len()).filter(|&i| pending(app, i)).count();
-            let items = [("Todos", None), ("Pendientes", Some(n))];
-            if let Some(i) = widgets::segmented(ui, "alcance", usize::from(app.only_pending), &items) {
-                app.only_pending = i == 1;
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let Some(f) = &app.fetch_all else {
-                    if widgets::icon_btn(ui, Icon::Fetch, "Buscar cambios en todos", false).clicked() {
-                        app.cmds.push(Cmd::FetchAll);
-                    }
-                    return;
-                };
-                if widgets::icon_btn(ui, Icon::Close, "Cancelar", false).clicked() {
-                    app.cmds.push(Cmd::CancelFetchAll);
-                }
-                ui.label(egui::RichText::new(format!("{}/{}", f.done, f.total)).size(11.5).color(p.dim));
-            });
-        });
-    });
+    let keys = app.picker.keys(ui.ctx(), id);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let n = (0..app.cfg.repos.len()).filter(|&i| pending(app, i)).count();
+    let items = [("Todos", None), ("Pendientes", Some(n))];
+    if let Some(i) = widgets::tabs(ui, "alcance", usize::from(app.only_pending), &items) {
+        app.only_pending = i == 1;
+        app.picker.restart();
+    }
+    if widgets::filter(ui, id, &mut app.picker.query, "Filtrar repositorios").changed() {
+        app.picker.restart();
+    }
+    egui::Panel::bottom("pie de repositorios").frame(widgets::foot()).show(ui, |ui| foot(app, ui));
 
     let rows = rows(app);
     if rows.is_empty() {
         ui.add_space(14.0);
         ui.vertical_centered(|ui| {
-            let t = if app.only_pending && app.repo_filter.is_empty() {
+            let t = if app.only_pending && app.picker.query.is_empty() {
                 "Nada pendiente en ningún repositorio"
             } else {
                 "Ningún repositorio coincide"
@@ -158,15 +156,51 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         });
         return;
     }
-    ui.spacing_mut().item_spacing.y = 0.0;
-    egui::ScrollArea::vertical().id_salt("repositorios").auto_shrink(false).show_rows(ui, ROW, rows.len(), |ui, range| {
-        for (n, row) in rows[range.clone()].iter().enumerate() {
+    let path = |n: usize| match rows[n] {
+        Row::Repo(i, _) => Some(&app.cfg.repos[i].path),
+        Row::Group { .. } => None,
+    };
+    let stops: Vec<usize> = (0..rows.len()).filter(|&n| path(n).is_some()).collect();
+    // Al abrir, el teclado queda sobre el último que se usó: ⌘T e Intro vuelven a él.
+    let here = app.session.as_ref().map(|s| &s.info.root);
+    let last = app.cfg.recent.iter().find(|p| Some(*p) != here).cloned();
+    let (at, go) = app.picker.walk(keys, &stops, |n| last.is_some() && path(n) == last.as_ref());
+    if go && let Some(p) = at.and_then(path) {
+        app.cmds.push(if Some(p) == here { Cmd::Touch } else { Cmd::Open(p.clone()) });
+    }
+    ui.add_space(6.0);
+    let area = egui::ScrollArea::vertical().id_salt("repositorios").auto_shrink(false);
+    app.picker.scroll(area, at, ROW).show_rows(ui, ROW, rows.len(), |ui, range| {
+        for n in range {
             // Un repositorio puede salir en Recientes y en su grupo: el id lleva la fila.
-            ui.push_id(range.start + n, |ui| match row {
+            ui.push_id(n, |ui| match &rows[n] {
                 Row::Group { key, title, n, open, pending } => group(app, key, title, *n, *open, *pending, ui),
-                Row::Repo(i, short) => repo(app, *i, *short, ui),
+                Row::Repo(i, short) => repo(app, *i, *short, at == Some(n), ui),
             });
         }
+    });
+}
+
+/// Lo que se hace con la lista entera.
+fn foot(app: &mut App, ui: &mut Ui) {
+    let p = pal(ui);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let add = Btn::new("Agregar").icon(Icon::Plus).kind(Kind::Ghost).show(ui).on_hover_text("Abrir, clonar, crear o importar");
+        Popup::menu(&add).show(|ui| add_menu(app, ui));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let Some(f) = &app.fetch_all else {
+                let all = Btn::new("Buscar en todos").icon(Icon::Fetch).kind(Kind::Ghost);
+                if all.show(ui).on_hover_text("Buscar cambios en todos los repositorios").clicked() {
+                    app.cmds.push(Cmd::FetchAll);
+                }
+                return;
+            };
+            if widgets::icon_btn(ui, Icon::Close, "Cancelar", false).clicked() {
+                app.cmds.push(Cmd::CancelFetchAll);
+            }
+            ui.label(egui::RichText::new(format!("Buscando {} de {}", f.done, f.total)).size(12.0).color(p.dim));
+        });
     });
 }
 
@@ -225,7 +259,7 @@ pub fn describe(s: &Summary) -> String {
     if v.is_empty() { "Sin pendientes".into() } else { v.join(", ") }
 }
 
-fn repo(app: &mut App, i: usize, short: bool, ui: &mut Ui) {
+fn repo(app: &mut App, i: usize, short: bool, on: bool, ui: &mut Ui) {
     let p = pal(ui);
     let r = &app.cfg.repos[i];
     let known = app.repos.get(&r.path);
@@ -240,11 +274,11 @@ fn repo(app: &mut App, i: usize, short: bool, ui: &mut Ui) {
     let r2 = rect.shrink2(vec2(8.0, 1.0));
     if current {
         ui.painter().rect_filled(r2, 6.0, p.select);
-        // Marca lateral: se distingue también sin depender del color de fondo.
-        let bar = Rect::from_min_size(pos2(r2.left(), r2.top() + 6.0), vec2(3.0, r2.height() - 12.0));
-        ui.painter().rect_filled(bar, 1.5, p.accent);
     } else if resp.hovered() || resp.has_focus() || resp.context_menu_opened() {
         ui.painter().rect_filled(r2, 6.0, p.hover);
+    }
+    if on {
+        widgets::cursor(ui, r2);
     }
     let y = rect.center().y;
     let mut right = r2.right() - 9.0;
@@ -274,7 +308,9 @@ fn repo(app: &mut App, i: usize, short: bool, ui: &mut Ui) {
         }
     }
     let color = if missing { p.faint } else if current { p.text } else { p.dim };
-    let x = r2.left() + 19.0;
+    let (icon, tone) = if missing { (Icon::Warn, p.del) } else { (Icon::Folder, if current { p.accent_text } else { p.faint }) };
+    icons::draw(ui.painter(), pos2(rect.left() + 22.0, y), 12.0, icon, tone);
+    let x = rect.left() + 38.0;
     let shown = prefix(&name).filter(|_| short).map_or(name.as_str(), |x| x.1);
     let end = widgets::text_at(ui, x, y, shown, 13.0, if current { SEMIBOLD } else { REGULAR }, color, right - x);
     // Un submódulo sin alias puede llamarse igual que otro: se dice de quién es.
@@ -320,43 +356,6 @@ fn repo(app: &mut App, i: usize, short: bool, ui: &mut Ui) {
         if widgets::item(ui, "Quitar de la lista", true) {
             cmds.push(Cmd::Forget(path.clone()));
         }
-    });
-}
-
-/// Pie del panel: la cuenta, el buscador y los ajustes.
-pub fn footer(app: &mut App, ui: &mut Ui) {
-    let p = pal(ui);
-    ui.spacing_mut().item_spacing.x = 2.0;
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        if widgets::icon_btn(ui, Icon::Gear, "Ajustes (⌘,)", false).clicked() {
-            app.cmds.push(Cmd::Show(Box::new(Modal::settings(app))));
-        }
-        if widgets::icon_btn(ui, Icon::Search, "Buscar o hacer (⌘K)", false).clicked() {
-            app.cmds.push(Cmd::Palette(super::palette::Scope::All));
-        }
-        let w = ui.available_width() - 4.0;
-        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            let who = app.accounts.as_ref().and_then(|a| a.active.clone());
-            let Some(who) = who else {
-                let loading = app.accounts.is_none();
-                let b = Btn::new(if loading { "Cuenta" } else { "Iniciar sesión" }).icon(Icon::User).kind(Kind::Ghost);
-                if b.show(ui).clicked() {
-                    app.cmds.push(Cmd::Show(Box::new(Modal::Account)));
-                }
-                return;
-            };
-            let g = widgets::galley(ui, &who, 13.0, 500.0, p.text, w - 44.0);
-            let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 42.0, 30.0), Sense::click());
-            widgets::label(&resp, Role::Button, &format!("Cuenta {who}"));
-            if resp.hovered() || resp.has_focus() {
-                ui.painter().rect_filled(r, 7.0, p.hover);
-            }
-            avatar(ui, pos2(r.left() + 16.0, r.center().y), 10.0, &who);
-            ui.painter().galley(pos2(r.left() + 32.0, r.center().y - g.size().y / 2.0), g, p.text);
-            if resp.on_hover_text("Tu cuenta de GitHub").clicked() {
-                app.cmds.push(Cmd::Show(Box::new(Modal::Account)));
-            }
-        });
     });
 }
 

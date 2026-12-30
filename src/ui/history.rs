@@ -1,4 +1,4 @@
-//! Pestaña Historial: grafo, detalle del commit y diff.
+//! Pestaña Historial: grafo en el panel lateral; detalle del commit y diff al centro.
 
 use super::changes::{badge, body, header};
 use super::icons::{self, Icon};
@@ -8,7 +8,7 @@ use super::theme::{REGULAR, SEMIBOLD, pal};
 use super::widgets::{self, Btn, Kind};
 use super::{App, Cmd};
 use crate::git::history::{ALL, Commit, CommitFile, Edge, Label};
-use egui::{CentralPanel, Frame, Id, Key, Margin, Panel, Rect, Role, Sense, Stroke, Ui, pos2, vec2};
+use egui::{Frame, Id, Key, Margin, Panel, Rect, Role, Sense, Stroke, Ui, pos2, vec2};
 use std::time::Instant;
 
 const ROW: f32 = 46.0;
@@ -19,93 +19,94 @@ pub fn filter_id() -> Id {
     Id::unique("buscar commits")
 }
 
+/// En el panel lateral: los commits.
+pub fn side(app: &mut App, ui: &mut Ui) {
+    let busy = app.busy.is_some();
+    if let Some(s) = &mut app.session {
+        list(s, busy, &mut app.cmds, ui);
+    }
+}
+
+/// Al centro: el commit elegido, sus archivos y el diff.
 pub fn show(app: &mut App, ui: &mut Ui) {
     let p = pal(ui);
     let busy = app.busy.is_some();
     let split = &mut app.cfg.split_diff;
     let Some(s) = &mut app.session else { return };
     let cmds = &mut app.cmds;
-    Panel::left("lista de commits")
-        .resizable(true)
-        .default_size(360.0)
-        .size_range(260.0..=680.0)
-        .frame(Frame::new().fill(p.panel))
-        .show(ui, |ui| list(s, busy, cmds, ui));
-    CentralPanel::default().frame(Frame::new().fill(p.panel)).show(ui, |ui| {
-        let Some(d) = s.history.detail.clone().filter(|d| s.history.selected.as_deref() == Some(&d.sha)) else {
+    let Some(d) = s.history.detail.clone().filter(|d| s.history.selected.as_deref() == Some(&d.sha)) else {
+        return;
+    };
+    let commit = s.history.commits.iter().find(|c| *c.sha == *d.sha);
+    Frame::new().inner_margin(Margin { left: 14, right: 14, top: 12, bottom: 10 }).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        let joint = d.sha == ALL;
+        let stash = s.refs.stashes.iter().find(|x| x.sha == d.sha);
+        let message = if let Some(t) = stash { t.name() } else if joint { "Todos los cambios juntos" } else { &d.message };
+        let (title, rest) = message.split_once('\n').unwrap_or((message, ""));
+        let mut job = egui::text::LayoutJob::single_section(title.to_owned(), super::theme::fmt(16.0, SEMIBOLD, p.text));
+        job.wrap.max_width = ui.available_width();
+        ui.label(job);
+        if !rest.trim().is_empty() {
+            egui::ScrollArea::vertical().id_salt(("mensaje", &d.sha)).max_height(96.0).auto_shrink([false, true]).show(ui, |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(rest.trim()).color(p.dim)).selectable(true).wrap());
+            });
+        }
+        if joint {
+            let n = s.history.commits.len() - 1;
+            let t = if n == 1 { "1 commit".to_owned() } else { format!("{n} commits") };
+            ui.label(egui::RichText::new(format!("{t}, {} archivos", d.files.len())).color(p.dim));
             return;
-        };
-        let commit = s.history.commits.iter().find(|c| *c.sha == *d.sha);
-        Frame::new().inner_margin(Margin { left: 14, right: 14, top: 12, bottom: 10 }).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 4.0;
-            let joint = d.sha == ALL;
-            let stash = s.refs.stashes.iter().find(|x| x.sha == d.sha);
-            let message = if let Some(t) = stash { t.name() } else if joint { "Todos los cambios juntos" } else { &d.message };
-            let (title, rest) = message.split_once('\n').unwrap_or((message, ""));
-            let mut job = egui::text::LayoutJob::single_section(title.to_owned(), super::theme::fmt(16.0, SEMIBOLD, p.text));
-            job.wrap.max_width = ui.available_width();
-            ui.label(job);
-            if !rest.trim().is_empty() {
-                egui::ScrollArea::vertical().id_salt(("mensaje", &d.sha)).max_height(96.0).auto_shrink([false, true]).show(ui, |ui| {
-                    ui.add(egui::Label::new(egui::RichText::new(rest.trim()).color(p.dim)).selectable(true).wrap());
-                });
-            }
-            if joint {
-                let n = s.history.commits.len() - 1;
-                let t = if n == 1 { "1 commit".to_owned() } else { format!("{n} commits") };
-                ui.label(egui::RichText::new(format!("{t}, {} archivos", d.files.len())).color(p.dim));
-                return;
-            }
-            if let Some(t) = stash {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(format!("Borrador guardado {}", widgets::ago(t.time))).color(p.dim));
-                    ui.add_space(6.0);
-                    if Btn::new("Recuperar cambios").kind(Kind::Primary).height(26.0).enabled(!busy).show(ui).clicked() {
-                        cmds.push(Cmd::StashPop(t.sha.clone()));
-                    }
-                    if Btn::new("Eliminar…").kind(Kind::Ghost).height(26.0).enabled(!busy).show(ui).clicked() {
-                        cmds.push(Cmd::Show(Box::new(Modal::drop_stash(t))));
-                    }
-                });
-                return;
-            }
+        }
+        if let Some(t) = stash {
             ui.horizontal(|ui| {
-                if let Some(c) = commit {
-                    ui.label(egui::RichText::new(&*c.author).color(p.dim)).on_hover_text(&*c.email);
+                ui.label(egui::RichText::new(format!("Borrador guardado {}", widgets::ago(t.time))).color(p.dim));
+                ui.add_space(6.0);
+                if Btn::new("Recuperar cambios").kind(Kind::Primary).height(26.0).enabled(!busy).show(ui).clicked() {
+                    cmds.push(Cmd::StashPop(t.sha.clone()));
                 }
-                ui.label(egui::RichText::new(&d.when).color(p.faint));
-                let sha = &d.sha[..d.sha.len().min(8)];
-                let r = ui.add(egui::Label::new(egui::RichText::new(sha).monospace().color(p.accent_text)).sense(Sense::click()));
-                if r.on_hover_text("Copiar SHA completo").clicked() {
-                    cmds.push(Cmd::CopyText(d.sha.clone()));
+                if Btn::new("Eliminar…").kind(Kind::Ghost).height(26.0).enabled(!busy).show(ui).clicked() {
+                    cmds.push(Cmd::Show(Box::new(Modal::drop_stash(t))));
                 }
             });
-        });
-        let line = ui.cursor().top();
-        ui.painter().hline(ui.max_rect().x_range(), line, Stroke::new(1.0, p.line));
-        // La lista de archivos ocupa lo justo y deja el resto al diff.
-        let want = (d.files.len() as f32 * 26.0 + 10.0).clamp(36.0, 170.0);
-        // Con un solo archivo, la lista repetiría el encabezado del diff.
-        let single = d.files.len() == 1 && !s.history.incoming;
-        if !single {
-            Panel::top(egui::Id::unique(("archivos", d.files.len().min(7))))
-            .resizable(d.files.len() > 6)
-            .default_size(want)
-            .size_range(36.0..=420.0)
-            .frame(Frame::new().inner_margin(Margin::symmetric(0, 4)))
-            .show(ui, |ui| files(s, &d, cmds, ui));
-        }
-        let Some(f) = s.history.file.as_ref().and_then(|p| d.files.iter().find(|f| f.path == *p)) else {
-            let r = ui.available_rect_before_wrap();
-            widgets::empty(ui, r, "Sin archivos cambiados", "");
             return;
-        };
-        header(ui, &f.path, f.orig.as_deref(), Some(f.kind), &s.history.pane, split, &mut app.opts, cmds);
-        if let Some(diff) = body(ui, &mut s.history.pane) {
-            let id = Id::unique(("diff", &d.sha, &f.path));
-            s.history.pane.view.show(ui, id, &diff, *split, None, &mut Vec::new());
         }
+        ui.horizontal(|ui| {
+            if let Some(c) = commit {
+                ui.label(egui::RichText::new(&*c.author).color(p.dim)).on_hover_text(&*c.email);
+            }
+            ui.label(egui::RichText::new(&d.when).color(p.faint));
+            let sha = &d.sha[..d.sha.len().min(8)];
+            let r = ui.add(egui::Label::new(egui::RichText::new(sha).monospace().color(p.accent_text)).sense(Sense::click()));
+            if r.on_hover_text("Copiar SHA completo").clicked() {
+                cmds.push(Cmd::CopyText(d.sha.clone()));
+            }
+        });
     });
+    let line = ui.cursor().top();
+    ui.painter().hline(ui.max_rect().x_range(), line, Stroke::new(1.0, p.line));
+    // La lista de archivos ocupa lo justo y deja el resto al diff.
+    let want = (d.files.len() as f32 * 26.0 + 10.0).clamp(36.0, 170.0);
+    // Con un solo archivo, la lista repetiría el encabezado del diff.
+    let single = d.files.len() == 1 && !s.history.incoming;
+    if !single {
+        Panel::top(egui::Id::unique(("archivos", d.files.len().min(7))))
+        .resizable(d.files.len() > 6)
+        .default_size(want)
+        .size_range(36.0..=420.0)
+        .frame(Frame::new().inner_margin(Margin::symmetric(0, 4)))
+        .show(ui, |ui| files(s, &d, cmds, ui));
+    }
+    let Some(f) = s.history.file.as_ref().and_then(|p| d.files.iter().find(|f| f.path == *p)) else {
+        let r = ui.available_rect_before_wrap();
+        widgets::empty(ui, r, "Sin archivos cambiados", "");
+        return;
+    };
+    header(ui, &f.path, f.orig.as_deref(), Some(f.kind), &s.history.pane, split, &mut app.opts, cmds);
+    if let Some(diff) = body(ui, &mut s.history.pane) {
+        let id = Id::unique(("diff", &d.sha, &f.path));
+        s.history.pane.view.show(ui, id, &diff, *split, None, &mut Vec::new());
+    }
 }
 
 fn files(s: &mut Session, d: &crate::git::history::Detail, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
@@ -214,12 +215,10 @@ fn list(s: &mut Session, busy: bool, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
 }
 
 fn search_box(s: &mut Session, ui: &mut Ui) {
-    Frame::new().inner_margin(Margin { left: 10, right: 10, top: 10, bottom: 6 }).show(ui, |ui| {
-        let r = widgets::search(ui, filter_id(), &mut s.history.query, "Buscar por mensaje, autor o SHA");
-        if r.changed() {
-            s.history.typed_at = Some(Instant::now());
-        }
-    });
+    if widgets::filter(ui, filter_id(), &mut s.history.query, "Buscar por mensaje, autor o SHA").changed() {
+        s.history.typed_at = Some(Instant::now());
+    }
+    ui.add_space(6.0);
 }
 
 fn commits(s: &mut Session, busy: bool, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
@@ -233,7 +232,6 @@ fn commits(s: &mut Session, busy: bool, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
             cmds.push(Cmd::SelectCommit(h.commits[next].sha.to_string()));
         }
     }
-    ui.spacing_mut().item_spacing.y = 0.0;
     let salt = ("historial", s.id, s.history.incoming);
     let mut area = egui::ScrollArea::vertical().id_salt(salt).auto_shrink(false);
     if std::mem::take(&mut s.history.reveal) && let Some(row) = current {
@@ -284,8 +282,8 @@ fn row(s: &Session, i: usize, graph: f32, busy: bool, cmds: &mut Vec<Cmd>, ui: &
     }
     if *c.sha == *ALL {
         let y = rect.center().y;
-        icons::draw(ui.painter(), pos2(rect.left() + 18.0, y), 13.0, Icon::Pull, p.accent_text);
-        widgets::text_at(ui, rect.left() + 34.0, y, &c.subject, 13.0, SEMIBOLD, p.text, rect.width() - 50.0);
+        icons::draw(ui.painter(), pos2(rect.left() + 22.0, y), 13.0, Icon::Pull, p.accent_text);
+        widgets::text_at(ui, rect.left() + 38.0, y, &c.subject, 13.0, SEMIBOLD, p.text, rect.width() - 50.0);
         if resp.clicked() {
             cmds.push(Cmd::SelectCommit(ALL.into()));
         }
@@ -295,7 +293,7 @@ fn row(s: &Session, i: usize, graph: f32, busy: bool, cmds: &mut Vec<Cmd>, ui: &
     if s.history.applied.is_empty() {
         draw_graph(ui, rect, c, i == usize::from(incoming));
     }
-    let x = rect.left() + 8.0 + graph;
+    let x = rect.left() + 15.0 + graph;
     let right = rect.right() - 14.0;
     let (y1, y2) = (rect.top() + 15.0, rect.top() + 32.0);
     // El título manda: las ramas y etiquetas van en la segunda línea.
@@ -367,7 +365,7 @@ fn now() -> i64 {
 fn draw_graph(ui: &Ui, rect: Rect, c: &Commit, first: bool) {
     let p = pal(ui);
     let paint = ui.painter();
-    let x = |lane: u8| rect.left() + 18.0 + f32::from(lane.min(MAX_LANES - 1)) * LANE;
+    let x = |lane: u8| rect.left() + 22.0 + f32::from(lane.min(MAX_LANES - 1)) * LANE;
     let col = |i: u8| p.lanes[i as usize % p.lanes.len()];
     let dot = pos2(x(c.graph.lane), rect.top() + 15.0);
     let curve = |a: egui::Pos2, b: egui::Pos2, color| {

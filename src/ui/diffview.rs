@@ -119,7 +119,9 @@ impl DiffView {
             let content_w = if split { view.width() + (gutter + SIGN + text_w - half).max(0.0) } else { gutter + SIGN + text_w };
             ui.set_min_size(vec2(content_w.max(view.width()), rows as f32 * ROW + 24.0));
 
-            let resp = ui.interact(clip, id.with("lineas"), Sense::click_and_drag());
+            // El borde izquierdo queda libre para arrastrar el ancho del panel lateral.
+            let hands = Rect::from_min_max(clip.min + vec2(5.0, 0.0), clip.max);
+            let resp = ui.interact(hands, id.with("lineas"), Sense::click_and_drag());
             widgets::label(&resp, Role::Document, "Diferencias");
             self.input(ui, &resp, d, &lay, include, out);
 

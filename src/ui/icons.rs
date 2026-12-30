@@ -15,6 +15,7 @@ pub enum Icon {
     Dash,
     Search,
     Down,
+    Up,
     Right,
     Sidebar,
     More,
@@ -32,6 +33,9 @@ pub enum Icon {
     Play,
     Pause,
     Spark,
+    Clock,
+    Code,
+    Edit,
 }
 
 /// Dibuja el ícono centrado; el trazo se diseñó en una cuadrícula de 16×16.
@@ -99,6 +103,7 @@ pub fn draw(p: &Painter, center: Pos2, size: f32, icon: Icon, color: Color32) {
             line(&[(10.4, 10.4), (13.8, 13.8)]);
         }
         Icon::Down => line(&[(4.0, 6.2), (8.0, 10.2), (12.0, 6.2)]),
+        Icon::Up => line(&[(4.0, 9.8), (8.0, 5.8), (12.0, 9.8)]),
         Icon::Right => line(&[(6.2, 4.0), (10.2, 8.0), (6.2, 12.0)]),
         Icon::Sidebar => {
             boxed((2.0, 3.0), (14.0, 13.0), 2.5);
@@ -175,6 +180,19 @@ pub fn draw(p: &Painter, center: Pos2, size: f32, icon: Icon, color: Color32) {
             star(6.8, 9.0, 5.6);
             line(&[(13.0, 1.4), (13.0, 5.0)]);
             line(&[(11.2, 3.2), (14.8, 3.2)]);
+        }
+        Icon::Clock => {
+            ring(8.0, 8.0, 5.8);
+            line(&[(8.0, 4.6), (8.0, 8.2), (10.6, 9.6)]);
+        }
+        Icon::Code => {
+            line(&[(5.0, 4.4), (1.6, 8.0), (5.0, 11.6)]);
+            line(&[(11.0, 4.4), (14.4, 8.0), (11.0, 11.6)]);
+            line(&[(9.2, 3.0), (6.8, 13.0)]);
+        }
+        Icon::Edit => {
+            line(&[(3.0, 13.0), (3.6, 9.8), (10.8, 2.6), (13.4, 5.2), (6.2, 12.4), (3.0, 13.0)]);
+            line(&[(9.2, 4.2), (11.8, 6.8)]);
         }
         Icon::User => {
             ring(8.0, 5.4, 2.8);
