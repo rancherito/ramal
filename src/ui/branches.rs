@@ -11,7 +11,7 @@ use egui::{Id, Rect, Role, Sense, Ui, pos2, vec2};
 
 const ROW: f32 = 29.0;
 
-enum Row {
+pub enum Row {
     Section(usize, &'static str, usize),
     Branch(usize),
     Stash(usize),
@@ -23,7 +23,7 @@ pub fn filter_id() -> Id {
 }
 
 /// Con algo escrito solo queda lo que coincide, aunque su grupo esté cerrado.
-fn rows(s: &Session, query: &str) -> Vec<Row> {
+pub fn rows(s: &Session, query: &str) -> Vec<Row> {
     let r = &s.refs;
     let q = query.trim().to_lowercase();
     let hit = |name: &str| q.is_empty() || name.to_lowercase().contains(&q);

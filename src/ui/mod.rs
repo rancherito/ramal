@@ -39,7 +39,7 @@ use crate::watcher::{self, RepoWatcher};
 use egui::{CentralPanel, Frame, Key, KeyboardShortcut, Modifiers, Panel, Ui};
 use modals::Modal;
 use remote::{Failed, FetchAll, Quiet, settle};
-use toasts::Toast;
+pub use toasts::Toast;
 use session::{Draft, Session, Tab, Writing};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -166,7 +166,7 @@ pub struct App {
     drafts: HashMap<PathBuf, Draft>,
     pub modal: Option<Modal>,
     pub palette: Option<palette::State>,
-    toasts: Vec<Toast>,
+    pub toasts: Vec<Toast>,
     pub busy: Option<Busy>,
     pub cmds: Vec<Cmd>,
     pub hosted: Option<Result<Vec<HostedRepo>, GitError>>,
@@ -194,7 +194,7 @@ pub struct App {
     pub resident: bool,
     menu: Option<bool>,
     /// Si la ventana ya tiene la barra de título alta.
-    tall: Option<bool>,
+    pub tall: Option<bool>,
     splash: Option<splash::Splash>,
     /// Hay una instalación de GitHub Desktop de la que importar.
     pub desktop: bool,

@@ -7,11 +7,11 @@ use crate::git::GitError;
 use egui::{Frame, Id};
 use std::time::{Duration, Instant};
 pub struct Toast {
-    pub(super) text: String,
-    pub(super) error: Option<GitError>,
-    pub(super) born: Instant,
+    pub text: String,
+    pub error: Option<GitError>,
+    pub born: Instant,
     /// Lo que se puede hacer al respecto, sin buscarlo en un menú.
-    pub(super) action: Option<(&'static str, Cmd)>,
+    pub action: Option<(&'static str, Cmd)>,
 }
 
 impl App {

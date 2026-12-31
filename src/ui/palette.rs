@@ -19,15 +19,15 @@ pub enum Scope {
     Branches,
 }
 
-struct Entry {
-    icon: Icon,
-    text: String,
-    hint: String,
+pub struct Entry {
+    pub icon: Icon,
+    pub text: String,
+    pub hint: String,
     /// Otra forma de encontrarlo, que no se muestra: el nombre de la carpeta.
     also: String,
     /// Lo que tiene pendiente un repositorio.
-    mark: String,
-    cmd: Cmd,
+    pub mark: String,
+    pub cmd: Cmd,
 }
 
 /// Tecla con la que se recorre una lista filtrable.
@@ -101,9 +101,9 @@ impl Picker {
 
 pub struct State {
     pub scope: Scope,
-    query: String,
-    entries: Vec<Entry>,
-    cursor: usize,
+    pub query: String,
+    pub entries: Vec<Entry>,
+    pub cursor: usize,
     fresh: bool,
 }
 
@@ -180,7 +180,7 @@ impl State {
         Self { entries, ..Self::list(Scope::All) }
     }
 
-    fn matches(&self) -> Vec<usize> {
+    pub fn matches(&self) -> Vec<usize> {
         let q = self.query.trim().to_lowercase();
         if q.is_empty() {
             return (0..self.entries.len()).collect();
@@ -225,7 +225,7 @@ fn score(q: &str, text: &str) -> Option<i32> {
 }
 
 /// Lo que se hace sin salir de la lista; lo demás la cierra.
-fn stays(c: &Cmd) -> bool {
+pub fn stays(c: &Cmd) -> bool {
     match c {
         Cmd::SaveConfig | Cmd::FetchAll | Cmd::CancelFetchAll | Cmd::ImportDesktop => true,
         Cmd::Pin(..) | Cmd::Forget(_) | Cmd::CopyText(_) => true,

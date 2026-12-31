@@ -260,11 +260,11 @@ impl DiffView {
 }
 
 /// Lo que abarca un clic en la barra: el bloque, o el hunk si es su cabecera.
-fn target(d: &Diff, line: usize) -> Range<usize> {
+pub fn target(d: &Diff, line: usize) -> Range<usize> {
     if d.lines[line].kind == LineKind::Hunk { d.hunk(line) } else { d.block(line) }
 }
 
-fn copy(d: &Diff, r: Range<usize>) -> String {
+pub fn copy(d: &Diff, r: Range<usize>) -> String {
     let lines: Vec<&str> = r.filter(|&i| d.lines[i].kind != LineKind::Hunk).map(|i| d.text(i)).collect();
     lines.join("\n")
 }

@@ -17,7 +17,7 @@ const RECENT: usize = 5;
 /// Un dueño con más que esto se reparte por el comienzo del nombre.
 const MANY: usize = 12;
 
-enum Row {
+pub enum Row {
     /// `pending`: cuántos esperan algo, para verlo también con el grupo cerrado.
     Group { key: String, title: String, n: usize, open: bool, pending: usize },
     /// Posición en la lista de la configuración, y si el grupo ya dice el comienzo del nombre.
@@ -25,7 +25,7 @@ enum Row {
 }
 
 /// «web - docs» → («web», «docs»).
-fn prefix(name: &str) -> Option<(&str, &str)> {
+pub fn prefix(name: &str) -> Option<(&str, &str)> {
     name.split_once(" - ").map(|(a, b)| (a.trim(), b.trim())).filter(|(a, b)| !a.is_empty() && !b.is_empty())
 }
 
@@ -50,12 +50,12 @@ fn matches(app: &App, i: usize, q: &str) -> bool {
     q.split_whitespace().all(|w| name.contains(w) || folder.contains(w))
 }
 
-fn pending(app: &App, i: usize) -> bool {
+pub fn pending(app: &App, i: usize) -> bool {
     let k = app.repos.get(&app.cfg.repos[i].path);
     k.and_then(|k| k.summary.as_ref()).is_some_and(Summary::pending)
 }
 
-fn rows(app: &App) -> Vec<Row> {
+pub fn rows(app: &App) -> Vec<Row> {
     let repos = &app.cfg.repos;
     let q = app.picker.query.trim().to_lowercase();
     if !q.is_empty() || app.only_pending {

@@ -26,7 +26,7 @@ pub fn filter_id() -> Id {
 }
 
 /// Por qué el botón de commit está apagado.
-fn missing(s: &Session) -> &'static str {
+pub fn missing(s: &Session) -> &'static str {
     if s.writing.is_some() {
         "Espera a que termine de escribirse el mensaje"
     } else if s.included() == 0 && !s.draft.amend {
@@ -53,7 +53,7 @@ pub fn badge(kind: FileKind, p: &Palette) -> (&'static str, Color32, &'static st
 }
 
 /// Nada que guardar ni nada escrito: sobra la caja del commit.
-fn idle(s: &Session) -> bool {
+pub fn idle(s: &Session) -> bool {
     s.loaded && s.status.files.is_empty() && s.status.pending.is_none() && !s.draft.amend && s.draft.is_empty()
 }
 
@@ -184,7 +184,7 @@ fn resting(s: &Session, accounts: Option<&Accounts>, busy: bool, cmds: &mut Vec<
     });
 }
 
-fn visible(s: &Session) -> Vec<usize> {
+pub fn visible(s: &Session) -> Vec<usize> {
     let q = s.changes.filter.trim().to_lowercase();
     let files = &s.status.files;
     (0..files.len()).filter(|&i| q.is_empty() || files[i].path.to_lowercase().contains(&q)).collect()

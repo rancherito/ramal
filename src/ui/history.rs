@@ -189,7 +189,7 @@ fn counts(ui: &Ui, mut right: f32, y: f32, added: Option<u32>, deleted: Option<u
 }
 
 /// El usuario tiene sin commit un archivo que también cambia en el remoto.
-fn touched(s: &Session, f: &CommitFile) -> bool {
+pub fn touched(s: &Session, f: &CommitFile) -> bool {
     s.status.files.iter().any(|l| l.path == f.path || f.orig.as_ref() == Some(&l.path))
 }
 

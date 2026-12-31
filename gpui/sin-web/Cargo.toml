@@ -1,0 +1,10 @@
+# Reemplazo vacío de la parte de gpui para navegadores. La verdadera fija
+# unicode-properties 0.1.3 y egui pide 0.1.5; en el escritorio no se usa.
+[package]
+name = "gpui_platform_web"
+version = "0.3.0"
+edition = "2024"
+publish = false
+
+[features]
+multithreaded = []

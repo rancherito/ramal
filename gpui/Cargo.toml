@@ -1,0 +1,38 @@
+# Experimento: la misma app con gpui en vez de egui. Va aparte, con su propio
+# Cargo.lock, para no sumarle dependencias a la versión principal.
+[package]
+name = "ramal-gpui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+ramal = { path = ".." }
+# Solo como reloj y buzón de la lógica compartida; no dibuja nada.
+egui = { version = "0.38", default-features = false }
+gpui-kit = { version = "1.2", default-features = false, features = ["gpui-pre", "component", "assets"] }
+futures = "0.3"
+
+[features]
+# Maneja la ventana desde un guion y saca capturas, para probarla.
+driver = ["gpui-kit/driver"]
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+debug = false
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+trim-paths = "object"
+
+[patch.crates-io]
+gpui_platform_web = { path = "sin-web" }
