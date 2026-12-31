@@ -116,6 +116,8 @@ Reglas que conviene no romper:
 
 - Al hacer commit se rearma el índice con lo elegido en pantalla. Lo que el usuario no vio nunca entra (`patch::remap`).
 - Todo descarte deja antes una copia en la Papelera.
+- Una lectura puede ser reemplazada por otra más nueva antes de empezar. Lo que iba a leer lo hereda la siguiente (`engine::Owed`), o Ramal creería que no hay remoto.
+- Antes de crear algo en GitHub se comprueba que el repositorio no tenga ya un remoto.
 - `GIT_LITERAL_PATHSPECS` solo va en comandos que reciben rutas: `git stash -u` falla en silencio con él.
 - `status` usa `--ignore-submodules=dirty`; sin eso, un repositorio con muchos submódulos tarda casi 1 s en vez de 12 ms.
 

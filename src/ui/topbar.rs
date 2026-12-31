@@ -200,7 +200,7 @@ fn sync(s: &Session, busy: Option<&super::Busy>, accounts: Option<&Accounts>, re
         return;
     }
     let st = &s.status;
-    if !s.loaded || st.head.is_none() || st.branch.is_none() {
+    if !s.loaded || !s.known || st.head.is_none() || st.branch.is_none() {
         return;
     }
     let ago = s

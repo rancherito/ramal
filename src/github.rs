@@ -4,7 +4,7 @@
 //! llavero del sistema: Ramal nunca ve ninguno de los dos.
 
 use crate::git::cmd::{self, Cancel};
-use crate::git::{GitError, Result};
+use crate::git::{GitError, Result, refs};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -172,6 +172,12 @@ pub fn repos() -> Result<Vec<HostedRepo>> {
 
 /// Crea el repositorio en GitHub, lo conecta como `origin` y envía la rama.
 pub fn publish(root: &Path, owner: &str, name: &str, private: bool) -> Result<()> {
+    // `gh` crea el repositorio antes de conectarlo: si ya hubiera un remoto,
+    // fallaría dejando otro vacío en GitHub.
+    if let Some(r) = refs::remotes(root).first() {
+        let at = refs::web_url(&r.url).unwrap_or_else(|| r.name.clone());
+        return Err(GitError::new(format!("Este repositorio ya está conectado a {at}. No se creó nada en GitHub.")));
+    }
     let full = format!("{owner}/{name}");
     let vis = if private { "--private" } else { "--public" };
     let mut c = gh(&["repo", "create", &full, vis, "--source", ".", "--remote", "origin", "--push"])?;
@@ -188,6 +194,16 @@ mod tests {
         assert_eq!(parse_code(out), Some(LoginCode { code: "AB12-9XYZ".into(), url: "https://github.com/login/device".into() }));
         assert_eq!(parse_code("one-time code: AB12-9XYZ\n"), None, "aún no llega la página");
         assert_eq!(parse_code("AB12-9XYZ https://github.com.malo.io/login/device"), None);
+    }
+
+    #[test]
+    fn never_publishes_twice() {
+        let t = tempfile::tempdir().unwrap();
+        cmd::write(t.path(), &["init", "-q"]).unwrap();
+        cmd::write(t.path(), &["remote", "add", "origin", "https://ana:clave@github.com/ana/uno.git"]).unwrap();
+        let e = publish(t.path(), "ana", "otro", true).unwrap_err().to_string();
+        assert!(e.contains("github.com/ana/uno") && e.contains("No se creó nada"), "{e}");
+        assert!(!e.contains("clave"), "nunca muestra la clave de la dirección");
     }
 
     #[test]

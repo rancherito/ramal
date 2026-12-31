@@ -337,11 +337,15 @@ impl App {
     fn refresh(&mut self, refs: bool) {
         let Some(s) = &mut self.session else { return };
         let seen = s.watcher.as_ref().map_or(0, RepoWatcher::take);
-        let refs = refs || seen & watcher::GIT != 0;
+        if refs || seen & watcher::GIT != 0 {
+            s.refs_owed.ask();
+        }
+        let owed = s.refs_owed.clone();
         s.dirty = false;
         s.last_refresh = Instant::now();
         let info = s.info.clone();
         self.eng.run(LaneId::Status, s.id, move |r| {
+            let refs = owed.take();
             let t = Instant::now();
             let result = status::load(&info);
             r.send(Event::Status { result, took: t.elapsed() });
@@ -577,7 +581,8 @@ impl App {
                 s.set_refs(r);
                 self.sync_log();
             }
-            Event::Refs(Err(_)) => {}
+            // Se intenta de nuevo con la próxima lectura.
+            Event::Refs(Err(_)) => s.refs_owed.ask(),
             Event::Log { query, skip, result, unpushed } => {
                 let h = &mut s.history;
                 if h.incoming || query != h.applied {

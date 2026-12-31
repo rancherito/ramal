@@ -17,6 +17,7 @@ use crate::secrets::Finding;
 use crate::ui::preview::Media;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -59,6 +60,23 @@ impl Lane {
         }
         q.push_back(job);
         self.shared.1.notify_one();
+    }
+}
+
+/// Algo que hay que releer junto con el próximo pedido. Los carriles de lectura
+/// descartan un pedido cuando llega otro más nuevo; así, lo que el descartado iba
+/// a leer lo hereda el siguiente en vez de perderse.
+#[derive(Clone, Default)]
+pub struct Owed(Arc<AtomicBool>);
+
+impl Owed {
+    pub fn ask(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    /// Lo llama el pedido que sí se ejecuta, justo antes de leer.
+    pub fn take(&self) -> bool {
+        self.0.swap(false, Ordering::AcqRel)
     }
 }
 
@@ -195,6 +213,35 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_replaced_read_owed_is_read_by_the_next_one() {
+        let e = Engine::new(egui::Context::default());
+        let gate = Arc::new(Mutex::new(()));
+        let held = gate.lock().unwrap();
+        let (g, started) = (gate.clone(), channel());
+        e.run(LaneId::Status, 1, move |_| {
+            started.0.send(()).unwrap();
+            drop(g.lock());
+        });
+        started.1.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Al abrir se piden los remotos; enseguida, la ventana recibe el foco y
+        // otro pedido más liviano reemplaza al primero.
+        let owed = Owed::default();
+        let (tx, rx) = channel();
+        owed.ask();
+        for name in ["abrir", "foco", "después"] {
+            let (o, tx) = (owed.clone(), tx.clone());
+            if name == "después" {
+                assert_eq!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+                break;
+            }
+            e.run(LaneId::Status, 1, move |_| tx.send((name, o.take())).unwrap());
+        }
+        drop(held);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(("foco", true)), "hereda lo que faltaba leer");
+        assert!(!owed.take(), "y no se repite después");
+    }
 
     #[test]
     fn a_refresh_does_not_cancel_opening_a_repository() {

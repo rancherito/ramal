@@ -2,7 +2,7 @@
 
 use super::diffview::DiffView;
 use super::preview::Preview;
-use crate::engine::{DiffKey, Loaded};
+use crate::engine::{DiffKey, Loaded, Owed};
 use crate::git::GitError;
 use crate::git::cmd::Cancel;
 use crate::git::diff::{Diff, Options};
@@ -174,6 +174,10 @@ pub struct Session {
     pub status: Arc<Status>,
     pub loaded: bool,
     pub refs: Arc<Refs>,
+    /// Ya se leyeron las ramas y los remotos: antes de eso, que no haya remoto no
+    /// significa nada.
+    pub known: bool,
+    pub refs_owed: Owed,
     pub web: Option<String>,
     pub tab: Tab,
     pub changes: Changes,
@@ -213,6 +217,8 @@ impl Session {
             status: Arc::default(),
             loaded: false,
             refs: Arc::default(),
+            known: false,
+            refs_owed: Owed::default(),
             web: None,
             tab: Tab::Changes,
             changes: Changes::default(),
@@ -234,6 +240,7 @@ impl Session {
     pub fn set_refs(&mut self, refs: Refs) {
         self.web = refs.remote_for(self.status.upstream.as_deref()).and_then(|r| web_url(&r.url));
         self.refs = Arc::new(refs);
+        self.known = true;
         self.last_fetch = crate::repos::fetched_at(&self.info.common_dir).max(self.last_fetch);
     }
 

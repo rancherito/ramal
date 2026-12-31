@@ -121,7 +121,7 @@ fn resting(s: &Session, accounts: Option<&Accounts>, busy: bool, cmds: &mut Vec<
     let p = pal(ui);
     let st = &s.status;
     let count = |n: u32| if n == 1 { "1 commit".to_owned() } else { format!("{n} commits") };
-    let local = s.refs.remotes.is_empty();
+    let local = s.known && s.refs.remotes.is_empty();
     let (title, body, next) = if st.behind > 0 {
         let b = format!("Hay {} en el remoto que aún no tienes.", count(st.behind));
         ("Sin cambios locales", b, Some((format!("Ver {} por traer", count(st.behind)), Cmd::Tab(Tab::Incoming))))

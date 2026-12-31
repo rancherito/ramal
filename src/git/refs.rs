@@ -132,7 +132,7 @@ fn stashes(root: &Path) -> Vec<Stash> {
         .collect()
 }
 
-fn remotes(root: &Path) -> Vec<Remote> {
+pub fn remotes(root: &Path) -> Vec<Remote> {
     let out = cmd::read_text(root, &["remote", "-v"]).unwrap_or_default();
     out.lines()
         .filter_map(|l| {
