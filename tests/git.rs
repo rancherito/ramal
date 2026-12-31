@@ -161,6 +161,68 @@ fn amend_adds_changes_and_message() {
     assert_eq!(ops::last_message(t.root()).unwrap(), "corregido\n\ncuerpo");
 }
 
+/// Miles de archivos nuevos, como los que deja una compilación sin ignorar.
+fn crowded() -> (T, CommitRequest) {
+    let t = T::with(&[("a", "1\n")]);
+    for i in 0..3000 {
+        t.put(&format!("salida/{}/archivo {i}", i % 50), &i.to_string());
+    }
+    let files = t.status().files;
+    assert_eq!(files.len(), 3000);
+    (t, CommitRequest { files, patches: vec![], message: "muchos".into(), amend: false })
+}
+
+#[test]
+fn a_big_commit_tells_how_far_along_it_is() {
+    let (t, req) = crowded();
+    let mut seen = Vec::new();
+    ops::commit_with(&t.repo, &req, &Cancel::default(), |p| seen.push(p.fraction)).unwrap();
+    assert_eq!(seen.pop(), Some(None), "al empezar el commit ya no hay porcentaje");
+    let seen: Vec<f32> = seen.into_iter().flatten().collect();
+    assert!(seen.len() > 5 && seen.is_sorted() && seen.iter().all(|f| *f < 1.0), "{seen:?}");
+    assert!(t.status().files.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_big_commit_can_be_cancelled() {
+    let (t, req) = crowded();
+    let cancel = Cancel::default();
+    // Con una parte ya preparada.
+    let e = ops::commit_with(&t.repo, &req, &cancel, |p| if p.fraction > Some(0.3) { cancel.cancel() }).unwrap_err();
+    assert!(e.cancelled);
+    assert_eq!(ops::last_message(t.root()).unwrap(), "inicial");
+    assert_eq!(t.status().files, req.files, "todo sigue como estaba");
+    assert!(!t.repo.git_dir.join("index.lock").exists());
+    ops::commit(&t.repo, &req).unwrap();
+    assert!(t.status().files.is_empty());
+}
+
+#[test]
+fn a_big_folder_that_became_a_file() {
+    let t = T::new();
+    for i in 0..1200 {
+        t.put(&format!("carpeta/{i}"), &i.to_string());
+    }
+    t.commit_all("inicial");
+    std::fs::remove_dir_all(t.root().join("carpeta")).unwrap();
+    t.put("carpeta", "ahora soy un archivo\n");
+    t.commit_all("cambio");
+    assert_eq!(t.head("carpeta"), "ahora soy un archivo\n");
+    assert!(t.status().files.is_empty());
+}
+
+#[test]
+fn past_the_point_of_no_return_cancelling_does_nothing() {
+    let c = Cancel::default();
+    c.seal().unwrap();
+    c.cancel();
+    assert!(!c.open() && c.seal().is_ok());
+    let c = Cancel::default();
+    c.cancel();
+    assert!(c.seal().unwrap_err().cancelled);
+}
+
 #[test]
 fn partial_commit_of_lines_in_several_hunks() {
     let base: String = (1..=40).map(|i| format!("l{i}\n")).collect();

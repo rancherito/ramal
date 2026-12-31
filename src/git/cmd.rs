@@ -3,6 +3,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -286,6 +287,15 @@ pub fn write_input(repo: &Path, args: &[&str], input: &[u8]) -> Result<String> {
     }
 }
 
+/// Como `write_input`, pero se puede cancelar.
+pub fn write_stoppable(repo: &Path, args: &[&str], input: &str, cancel: &Cancel) -> Result<()> {
+    let mut c = writer(repo);
+    literal_paths(&mut c, args);
+    c.args(args);
+    let o = talk(c, input, Duration::MAX, cancel)?;
+    if o.ok { Ok(()) } else { Err(GitError::new(if o.err.is_empty() { "git terminó con error".into() } else { o.err })) }
+}
+
 /// Pide terminar en vez de matar: así git borra sus archivos `.lock` y el
 /// repositorio no queda bloqueado.
 fn stop(c: &mut Child) {
@@ -298,9 +308,9 @@ fn stop(c: &mut Child) {
     let _ = c.kill();
 }
 
-/// Permite cancelar una operación de red desde la interfaz.
+/// Permite cancelar desde la interfaz una operación que tarda.
 #[derive(Clone, Default)]
-pub struct Cancel(Arc<Mutex<CancelState>>);
+pub struct Cancel(Arc<Mutex<CancelState>>, Arc<AtomicBool>);
 
 #[derive(Default)]
 struct CancelState {
@@ -311,10 +321,29 @@ struct CancelState {
 impl Cancel {
     pub fn cancel(&self) {
         let mut s = self.0.lock().unwrap();
+        if !self.open() {
+            return;
+        }
         s.cancelled = true;
         if let Some(c) = &mut s.child {
             stop(c);
         }
+    }
+
+    /// Todavía se puede cancelar.
+    pub fn open(&self) -> bool {
+        !self.1.load(Ordering::Acquire)
+    }
+
+    /// Llega la parte que no se puede dejar a medias: desde aquí, `cancel` no hace
+    /// nada. Falla si ya se había cancelado.
+    pub fn seal(&self) -> Result<()> {
+        let s = self.0.lock().unwrap();
+        if s.cancelled {
+            return Err(stopped());
+        }
+        self.1.store(true, Ordering::Release);
+        Ok(())
     }
 
     /// Queda a cargo del proceso, para poder detenerlo.
@@ -333,8 +362,12 @@ impl Cancel {
             Some(mut c) => c.wait().map_err(spawn_err)?.success(),
             None => false,
         };
-        if s.cancelled { Err(GitError { detail: "Cancelado".into(), cancelled: true }) } else { Ok(ok) }
+        if s.cancelled { Err(stopped()) } else { Ok(ok) }
     }
+}
+
+fn stopped() -> GitError {
+    GitError { detail: "Cancelado".into(), cancelled: true }
 }
 
 /// Respuesta de un programa que no es git.
@@ -409,7 +442,6 @@ pub fn write_progress(
     cancel: &Cancel,
     mut on: impl FnMut(Progress),
 ) -> Result<()> {
-    let stopped = || GitError { detail: "Cancelado".into(), cancelled: true };
     if cancel.0.lock().unwrap().cancelled {
         return Err(stopped());
     }

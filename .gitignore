@@ -1,3 +1,5 @@
 /target
+# Compilación del experimento de la rama experimento-gpui.
+/gpui/target
 /dist
 .DS_Store

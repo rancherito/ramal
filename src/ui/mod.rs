@@ -22,7 +22,7 @@ pub mod widgets;
 
 use crate::ai::{self, Written};
 use crate::config::{Config, Damage, Repo, Theme};
-use crate::engine::{DiffKey, Engine, Event, LaneId, Outcome};
+use crate::engine::{DiffKey, Engine, Event, LaneId, Outcome, Reply};
 use crate::git::cmd::{Cancel, Progress};
 use crate::git::diff::{self, Options};
 use crate::git::ops::{self, Push, Side};
@@ -154,8 +154,43 @@ pub struct Busy {
     pub label: String,
     pub progress: Progress,
     pub cancel: Option<Cancel>,
+    /// Habla con el remoto.
+    pub remote: bool,
+    pub since: Instant,
     /// Rama a la que se intentaba cambiar, por si hay que ofrecer un stash.
     switching: Option<(String, bool)>,
+}
+
+impl Busy {
+    fn new(label: &str) -> Self {
+        Self {
+            label: label.into(),
+            progress: Progress::default(),
+            cancel: None,
+            remote: false,
+            since: Instant::now(),
+            switching: None,
+        }
+    }
+
+    /// Ofrecer cancelar. Lo local suele durar un instante: el botón solo aparece
+    /// si se alarga, para que no parpadee en cada commit.
+    pub fn can_stop(&self) -> bool {
+        let slow = self.remote || self.since.elapsed() > Duration::from_millis(600);
+        slow && self.cancel.as_ref().is_some_and(Cancel::open)
+    }
+}
+
+/// Git informa cientos de veces por segundo: solo pasan cambios visibles.
+fn steps(r: &Reply) -> impl FnMut(Progress) {
+    let mut last = Progress::default();
+    move |p| {
+        let step = |x: &Progress| x.fraction.map(|v| (v * 100.0) as i32);
+        if p.text != last.text || step(&p) != step(&last) {
+            last = p.clone();
+            r.send(Event::Progress(p));
+        }
+    }
 }
 
 pub struct App {
@@ -715,7 +750,7 @@ impl App {
     fn done(&mut self, sid: u64, result: Result<Outcome, GitError>) {
         let busy = self.busy.take();
         let current = self.session.as_ref().is_some_and(|s| s.id == sid);
-        if result.is_ok() && busy.as_ref().is_some_and(|b| b.cancel.is_some()) {
+        if result.is_ok() && busy.as_ref().is_some_and(|b| b.remote) {
             // Hubo conexión: lo que falló antes ya no cuenta.
             self.offline = None;
             if let Some(s) = self.session.as_ref().filter(|_| current) {
@@ -816,8 +851,23 @@ impl App {
             return;
         }
         let (id, info) = (s.id, s.info.clone());
-        self.busy = Some(Busy { label: label.into(), progress: Progress::default(), cancel: None, switching: None });
+        self.busy = Some(Busy::new(label));
         self.eng.run(LaneId::Ops, id, move |r| r.send(Event::Done { result: f(&info) }));
+    }
+
+    /// Como `op`, para lo que puede tardar: informa su avance y se puede cancelar.
+    fn long_op(
+        &mut self,
+        label: &str,
+        f: impl FnOnce(&RepoInfo, &Cancel, &mut dyn FnMut(Progress)) -> Result<Outcome, GitError> + Send + 'static,
+    ) {
+        let Some(s) = self.session.as_ref().filter(|_| self.busy.is_none()) else { return };
+        let (id, info, cancel) = (s.id, s.info.clone(), Cancel::default());
+        self.busy = Some(Busy { cancel: Some(cancel.clone()), ..Busy::new(label) });
+        self.eng.run(LaneId::Ops, id, move |r| {
+            let result = f(&info, &cancel, &mut steps(r));
+            r.send(Event::Done { result });
+        });
     }
 
     fn net(
@@ -832,19 +882,10 @@ impl App {
         let quiet = self.session.as_ref().and_then(|s| self.quiet.get(&s.info.common_dir));
         let wait: Vec<_> = quiet.map(|q| (q.cancel.cancel(), q.done.clone()).1).into_iter().collect();
         let cancel = Cancel::default();
-        self.busy =
-            Some(Busy { label: label.into(), progress: Progress::default(), cancel: Some(cancel.clone()), switching: None });
+        self.busy = Some(Busy { cancel: Some(cancel.clone()), remote: true, ..Busy::new(label) });
         self.eng.run(LaneId::Ops, id, move |r| {
             settle(&wait);
-            let mut last = Progress::default();
-            let result = f(&cancel, &mut |p| {
-                // Git informa cientos de veces por segundo: solo pasan cambios visibles.
-                let step = |x: &Progress| x.fraction.map(|v| (v * 100.0) as i32);
-                if p.text != last.text || step(&p) != step(&last) {
-                    last = p.clone();
-                    r.send(Event::Progress(p));
-                }
-            });
+            let result = f(&cancel, &mut steps(r));
             r.send(Event::Done { result });
         });
     }
@@ -945,12 +986,12 @@ impl App {
                 }
                 let req = s.commit_request();
                 let (target, unborn) = (s.commit_target(), s.status.head.is_none());
-                self.op("Creando commit", move |i| {
+                self.long_op("Creando commit", move |i, cancel, on| {
                     let found = if check { secrets::scan(&i.root, unborn, &target) } else { Vec::new() };
                     if !found.is_empty() {
                         return Ok(Outcome::Secrets(found));
                     }
-                    ops::commit(i, &req).map(|()| Outcome::Committed)
+                    ops::commit_with(i, &req, cancel, on).map(|()| Outcome::Committed)
                 });
             }
             Cmd::Write if self.session.as_ref().is_some_and(|s| s.draft.is_own()) => {

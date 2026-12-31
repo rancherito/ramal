@@ -46,15 +46,69 @@ pub struct CommitRequest {
     pub amend: bool,
 }
 
-/// El índice se rearma con lo elegido en la interfaz, y luego se hace commit.
 pub fn commit(repo: &RepoInfo, req: &CommitRequest) -> Result<()> {
-    let root = &repo.root;
+    commit_with(repo, req, &Cancel::default(), |_| {})
+}
+
+/// Deja el índice como en HEAD, sin tocar los archivos.
+fn unstage(root: &Path) -> Result<()> {
     if is_unborn(root) {
-        cmd::write(root, &["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", "."])?;
+        cmd::write(root, &["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", "."]).map(drop)
     } else {
-        cmd::write(root, &["reset", "-q", "--", "."])?;
+        cmd::write(root, &["reset", "-q", "--", "."]).map(drop)
     }
-    with_stdin_paths(root, &["add", "-A"], req.files.iter().flat_map(both_paths))?;
+}
+
+/// Archivos y bytes que se preparan de una vez. Git compara cada archivo con toda
+/// la lista que recibe: por partes tarda menos, y se sabe cuánto falta.
+const BATCH: (usize, u64) = (500, 32 << 20);
+
+fn stage(root: &Path, files: &[FileChange], cancel: &Cancel, on: &mut impl FnMut(Progress)) -> Result<()> {
+    // Leer un archivo cuesta algo aunque esté vacío.
+    let weigh = |f: &FileChange| 4096 + root.join(&f.path).symlink_metadata().map_or(0, |m| m.len());
+    let mut all: Vec<(&FileChange, u64)> = files.iter().map(|f| (f, weigh(f))).collect();
+    // Lo que desaparece va antes: su carpeta puede ser ahora un archivo, y al
+    // agregarlo git quitaría del índice las rutas que faltan por preparar.
+    all.sort_by_key(|(f, _)| match f.kind {
+        FileKind::Deleted => 0,
+        FileKind::Renamed => 1,
+        _ => 2,
+    });
+    let total: u64 = all.iter().map(|x| x.1).sum();
+    let (mut rest, mut done) = (&all[..], 0);
+    while !rest.is_empty() {
+        let (mut n, mut size) = (0, 0);
+        while n < rest.len().min(BATCH.0) && size < BATCH.1 {
+            size += rest[n].1;
+            n += 1;
+        }
+        let (now, later) = rest.split_at(n);
+        if n < all.len() {
+            on(Progress { text: "Preparando archivos".into(), fraction: Some(done as f32 / total as f32) });
+        }
+        let list: String = now.iter().flat_map(|(f, _)| both_paths(f)).flat_map(|p| [p, "\0"]).collect();
+        let mut a = vec!["add", "-A"];
+        a.extend(FROM_STDIN);
+        cmd::write_stoppable(root, &a, &list, cancel)?;
+        done += size;
+        rest = later;
+    }
+    Ok(())
+}
+
+/// El índice se rearma con lo elegido en la interfaz, y luego se hace commit.
+/// Lo que tarda es preparar los archivos: solo eso informa su avance y se puede
+/// cancelar.
+pub fn commit_with(repo: &RepoInfo, req: &CommitRequest, cancel: &Cancel, mut on: impl FnMut(Progress)) -> Result<()> {
+    let root = &repo.root;
+    if cfg!(not(unix)) {
+        // Ahí parar a git es matarlo, y dejaría el índice bloqueado.
+        cancel.seal()?;
+    }
+    unstage(root)?;
+    let ready = stage(root, &req.files, cancel, &mut on).and_then(|()| cancel.seal());
+    ready.inspect_err(|_| _ = unstage(root))?;
+    on(Progress::default());
     for p in &req.patches {
         cmd::write_input(root, &["apply", "--cached", "--whitespace=nowarn", "-"], p)?;
     }

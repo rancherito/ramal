@@ -429,7 +429,8 @@ fn row(s: &mut Session, shown: &[usize], n: usize, busy: bool, cmds: &mut Vec<Cm
         let what = if many { format!("los {} seleccionados", group.len()) } else { short };
         let chosen = s.chosen();
         let all = format!("los {} marcados", chosen.len());
-        let same = chosen.len() == group.len() && group.iter().all(|g| chosen.contains(g));
+        // Los dos siguen el orden de la lista.
+        let same = chosen == group;
         let bulk = chosen.len() > 1 && !same && !busy && s.status.pending.is_none();
         let mut sets = vec![(what, group, ok)];
         if bulk {

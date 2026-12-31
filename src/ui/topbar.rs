@@ -192,7 +192,7 @@ fn sync(s: &Session, busy: Option<&super::Busy>, accounts: Option<&Accounts>, re
             (false, Some(f)) => format!("{} {:.0} %", b.progress.text, f * 100.0),
             _ => b.label.clone(),
         };
-        if b.cancel.is_some() && widgets::icon_btn(ui, Icon::Close, "Cancelar", false).clicked() {
+        if b.can_stop() && widgets::icon_btn(ui, Icon::Close, "Cancelar", false).clicked() {
             cmds.push(Cmd::CancelOp);
         }
         Btn::new(&text).enabled(false).progress(b.progress.fraction).show(ui);
