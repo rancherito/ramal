@@ -50,3 +50,5 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+# Sin esto el programa lleva dentro las rutas de quien lo compiló, con su usuario.
+trim-paths = "object"

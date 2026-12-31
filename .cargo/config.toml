@@ -1,0 +1,5 @@
+# Al actualizar dependencias se dejan pasar unos días: una versión comprometida
+# suele descubrirse y retirarse pronto. Compilar no cambia nada: usa Cargo.lock.
+# `cargo update` puede volver a la versión anterior de una recién publicada.
+[registry]
+global-min-publish-age = "7 days"
