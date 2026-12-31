@@ -19,15 +19,32 @@ pub fn filter_id() -> Id {
     Id::unique("buscar commits")
 }
 
-/// En el panel lateral: los commits.
+/// En el panel lateral: los commits y, debajo, los archivos del elegido.
 pub fn side(app: &mut App, ui: &mut Ui) {
     let busy = app.busy.is_some();
-    if let Some(s) = &mut app.session {
-        list(s, busy, &mut app.cmds, ui);
+    let Some(s) = &mut app.session else { return };
+    if !s.history.commits.is_empty() {
+        // Siempre está, también con un solo archivo: si apareciera y se fuera,
+        // la lista de commits saltaría al recorrerla.
+        let room = ui.available_height();
+        Panel::bottom("archivos del commit")
+            .resizable(true)
+            .default_size(room * 0.4)
+            .size_range(90.0..=(room - 150.0).max(90.0))
+            .frame(Frame::NONE)
+            .show(ui, |ui| {
+                ui.expand_to_include_rect(ui.max_rect());
+                ui.spacing_mut().item_spacing.y = 0.0;
+                // Mientras se lee otro commit sigue el anterior, para no parpadear.
+                if let Some(d) = s.history.detail.clone() {
+                    files(s, &d, &mut app.cmds, ui);
+                }
+            });
     }
+    list(s, busy, &mut app.cmds, ui);
 }
 
-/// Al centro: el commit elegido, sus archivos y el diff.
+/// Al centro: el mensaje del commit elegido y el diff de un archivo.
 pub fn show(app: &mut App, ui: &mut Ui) {
     let p = pal(ui);
     let busy = app.busy.is_some();
@@ -85,18 +102,6 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     });
     let line = ui.cursor().top();
     ui.painter().hline(ui.max_rect().x_range(), line, Stroke::new(1.0, p.line));
-    // La lista de archivos ocupa lo justo y deja el resto al diff.
-    let want = (d.files.len() as f32 * 26.0 + 10.0).clamp(36.0, 170.0);
-    // Con un solo archivo, la lista repetiría el encabezado del diff.
-    let single = d.files.len() == 1 && !s.history.incoming;
-    if !single {
-        Panel::top(egui::Id::unique(("archivos", d.files.len().min(7))))
-        .resizable(d.files.len() > 6)
-        .default_size(want)
-        .size_range(36.0..=420.0)
-        .frame(Frame::new().inner_margin(Margin::symmetric(0, 4)))
-        .show(ui, |ui| files(s, &d, cmds, ui));
-    }
     let Some(f) = s.history.file.as_ref().and_then(|p| d.files.iter().find(|f| f.path == *p)) else {
         let r = ui.available_rect_before_wrap();
         widgets::empty(ui, r, "Sin archivos cambiados", "");
@@ -111,44 +116,49 @@ pub fn show(app: &mut App, ui: &mut Ui) {
 
 fn files(s: &mut Session, d: &crate::git::history::Detail, cmds: &mut Vec<Cmd>, ui: &mut Ui) {
     let p = pal(ui);
-    ui.spacing_mut().item_spacing.y = 0.0;
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+    let y = r.center().y;
+    let n = d.files.len();
+    let text = if n == 1 { "1 archivo".to_owned() } else { format!("{n} archivos") };
+    widgets::text_at(ui, r.left() + 14.0, y, &text, 12.0, REGULAR, p.dim, r.width() - 120.0);
+    let total = |f: fn(&CommitFile) -> Option<u32>| Some(d.files.iter().filter_map(f).sum::<u32>());
+    counts(ui, r.right() - 14.0, y, total(|f| f.added), total(|f| f.deleted));
     egui::ScrollArea::vertical().id_salt(("archivos", &d.sha)).min_scrolled_height(0.0).auto_shrink(false).show_rows(ui, 26.0, d.files.len(), |ui, range| {
         for f in &d.files[range] {
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
             let on = s.history.file.as_ref() == Some(&f.path);
             let (letter, color, word) = badge(f.kind, p);
             resp.widget_info(|| egui::WidgetInfo::selected(Role::ListItem, true, on, format!("{}, {word}", f.path)));
-            let r = rect.shrink2(vec2(6.0, 1.0));
-            if on || resp.hovered() {
-                ui.painter().rect_filled(r, 6.0, if on { p.select } else { p.hover });
+            if on || resp.hovered() || resp.context_menu_opened() {
+                ui.painter().rect_filled(rect.shrink2(vec2(6.0, 1.0)), 6.0, if on { p.select } else { p.hover });
             }
             let y = rect.center().y;
-            ui.painter().text(pos2(r.left() + 12.0, y), egui::Align2::CENTER_CENTER, letter, egui::FontId::proportional(11.5), color);
-            let mut right = r.right() - 8.0;
-            let mut warn = None;
-            if s.history.incoming {
-                if s.history.conflicts.as_ref().is_some_and(|c| c.contains(&f.path)) {
-                    warn = Some(("chocará", p.del));
-                } else if touched(s, f) {
-                    warn = Some(("la tienes modificada", p.accent_text));
-                }
-            }
-            for (n, sign, c) in [(f.deleted, "−", p.del), (f.added, "+", p.add)] {
-                if let Some(n) = n.filter(|n| *n > 0) {
-                    let g = widgets::galley(ui, &format!("{sign}{n}"), 11.5, REGULAR, c, 70.0);
-                    right -= g.size().x;
-                    ui.painter().galley(pos2(right, y - g.size().y / 2.0), g, c);
-                    right -= 7.0;
-                }
+            ui.painter().text(pos2(rect.left() + 22.0, y), egui::Align2::CENTER_CENTER, letter, egui::FontId::proportional(11.5), color);
+            let mut right = counts(ui, rect.right() - 14.0, y, f.added, f.deleted) - 7.0;
+            let warn = if !s.history.incoming {
+                None
+            } else if s.history.conflicts.as_ref().is_some_and(|c| c.contains(&f.path)) {
+                Some(("chocará", p.del))
+            } else if touched(s, f) {
+                Some(("la tienes modificada", p.accent_text))
+            } else {
+                None
+            };
+            if let Some((_, c)) = warn {
+                right -= 13.0;
+                icons::draw(ui.painter(), pos2(right + 6.5, y), 12.0, Icon::Warn, c);
+                right -= 6.0;
             }
             let (dir, name) = f.path.rsplit_once('/').unwrap_or(("", &f.path));
-            let x = r.left() + 26.0;
+            let x = rect.left() + 38.0;
             let end = widgets::text_at(ui, x, y, name, 13.0, 460.0, p.text, right - x);
-            let end = match warn {
-                Some((t, c)) => widgets::chip(ui, end + 8.0, y, t, c, right - end - 14.0) - 5.0,
-                None => end,
-            };
-            widgets::text_at(ui, end + 7.0, y, dir, 11.5, REGULAR, p.faint, right - end - 14.0);
+            widgets::text_at(ui, end + 7.0, y, dir, 11.5, REGULAR, p.faint, right - end - 7.0);
+            // El panel es angosto: la ruta completa y el aviso se leen al pasar por encima.
+            let mut tip = f.orig.as_ref().map_or_else(|| f.path.clone(), |o| format!("{o}\n→ {}", f.path));
+            if let Some((t, _)) = warn {
+                tip += &format!("\n{}{}", t[..1].to_uppercase(), &t[1..]);
+            }
+            let resp = resp.on_hover_text(tip);
             if resp.clicked() {
                 cmds.push(Cmd::SelectCommitFile(f.path.clone()));
             }
@@ -162,6 +172,20 @@ fn files(s: &mut Session, d: &crate::git::history::Detail, cmds: &mut Vec<Cmd>, 
             });
         }
     });
+}
+
+/// «+12 −3» hasta `right`. Devuelve dónde empieza.
+fn counts(ui: &Ui, mut right: f32, y: f32, added: Option<u32>, deleted: Option<u32>) -> f32 {
+    let p = pal(ui);
+    for (n, sign, c) in [(deleted, "−", p.del), (added, "+", p.add)] {
+        if let Some(n) = n.filter(|n| *n > 0) {
+            let g = widgets::galley(ui, &format!("{sign}{n}"), 11.5, REGULAR, c, 70.0);
+            right -= g.size().x;
+            ui.painter().galley(pos2(right, y - g.size().y / 2.0), g, c);
+            right -= 7.0;
+        }
+    }
+    right
 }
 
 /// El usuario tiene sin commit un archivo que también cambia en el remoto.

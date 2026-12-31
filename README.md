@@ -22,8 +22,9 @@ cargo run --release -- .   # abre la carpeta actual sin empaquetar
 
 Arriba, el repositorio y la rama: un clic en cada uno despliega su lista. El panel
 lateral muestra los archivos cambiados y la caja del commit, el historial o lo que
-está por traer; a la derecha va el diff. La cuenta y los ajustes están en el
-círculo de la esquina.
+está por traer; a la derecha va el diff. En el historial, los archivos del commit
+elegido van debajo de la lista, y la línea que los separa se arrastra. La cuenta y
+los ajustes están en el círculo de la esquina.
 
 En el diff, clic en la barra ámbar incluye o quita un bloque del commit; clic o
 arrastre sobre los números, líneas sueltas. Clic derecho para descartar.
