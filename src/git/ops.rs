@@ -458,6 +458,11 @@ pub fn clone(url: &str, dest: &Path, cancel: &Cancel, on: impl FnMut(Progress)) 
     cmd::write_progress(parent, &["clone", "--progress", "--recurse-submodules", "--", url, &d], cancel, on)
 }
 
+/// Descarga un submódulo en el commit que su repositorio tiene anotado.
+pub fn submodule(top: &Path, rel: &str, cancel: &Cancel, on: impl FnMut(Progress)) -> Result<()> {
+    cmd::write_progress(top, &["submodule", "update", "--init", "--recursive", "--progress", "--", rel], cancel, on)
+}
+
 pub fn init(dest: &Path) -> Result<()> {
     std::fs::create_dir_all(dest).map_err(|e| GitError::new(format!("No se pudo crear la carpeta: {e}")))?;
     cmd::write(dest, &["-c", "init.defaultBranch=main", "init", "-q"]).map(drop)

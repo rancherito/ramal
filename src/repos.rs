@@ -16,6 +16,18 @@ pub struct Meta {
     /// Repositorio que lo contiene, si es un submódulo.
     pub parent: Option<String>,
     pub web: Option<String>,
+    /// Dirección del remoto, sin claves.
+    pub url: Option<String>,
+    /// Ya no existe la carpeta.
+    pub gone: bool,
+}
+
+impl Meta {
+    pub fn of(url: Option<&str>) -> Self {
+        let web = url.and_then(refs::web_url);
+        let owner = web.as_ref().and_then(|w| w.split('/').nth(3)).map(str::to_owned);
+        Self { owner, web, url: url.map(refs::without_password), ..Default::default() }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -82,10 +94,22 @@ fn origin(config: &str) -> Option<&str> {
 
 pub fn meta(root: &Path) -> Meta {
     let config = git_dir(root).and_then(|d| std::fs::read_to_string(d.join("config")).ok()).unwrap_or_default();
-    let web = origin(&config).and_then(refs::web_url);
-    let owner = web.as_ref().and_then(|w| w.split('/').nth(3)).map(str::to_owned);
-    let parent = root.ancestors().skip(1).find(|a| a.join(".git").exists()).map(name_of);
-    Meta { owner, parent, web }
+    Meta { parent: container(root).map(name_of), gone: !root.exists(), ..Meta::of(origin(&config)) }
+}
+
+/// El repositorio dentro del que está esta carpeta.
+fn container(root: &Path) -> Option<&Path> {
+    root.ancestors().skip(1).find(|a| a.join(".git").exists())
+}
+
+/// Si es un submódulo, el repositorio que lo contiene y su ruta allí. Aunque su
+/// carpeta no exista.
+pub fn submodule(root: &Path) -> Option<(PathBuf, String)> {
+    let top = container(root)?;
+    let rel = root.strip_prefix(top).ok()?.to_str()?.replace('\\', "/");
+    let list = std::fs::read_to_string(top.join(".gitmodules")).ok()?;
+    let listed = list.lines().filter_map(|l| l.split_once('=')).any(|(k, v)| k.trim() == "path" && v.trim() == rel);
+    listed.then(|| (top.to_owned(), rel))
 }
 
 pub fn summary(root: &Path) -> Summary {
@@ -165,7 +189,7 @@ pub fn desktop_at(dir: &Path) -> Result<Vec<Repo>> {
         .filter_map(|v| {
             let path = PathBuf::from(leveldb::text(v, "path")?);
             let alias = leveldb::text(v, "alias").filter(|a| !a.trim().is_empty());
-            path.join(".git").exists().then_some(Repo { path, alias, pinned: false })
+            path.join(".git").exists().then(|| Repo { alias, ..Repo::new(&path) })
         })
         .collect();
     v.sort_by(|a, b| a.path.cmp(&b.path));
@@ -208,6 +232,20 @@ mod tests {
         assert_eq!(origin(c), Some("git@github.com:Org/a.git"));
         assert_eq!(origin("[remote \"otro\"]\nurl=z"), Some("z"));
         assert_eq!(origin("[core]\n"), None);
+    }
+
+    #[test]
+    fn what_is_known_of_a_folder_that_is_gone() {
+        let t = tempfile::tempdir().unwrap();
+        let m = meta(&t.path().join("no está"));
+        assert!(m.gone && m.url.is_none());
+        let m = Meta::of(Some("https://ana:clave@github.com/Org/a.git"));
+        assert_eq!((m.owner.as_deref(), m.url.as_deref()), (Some("Org"), Some("https://github.com/Org/a.git")));
+
+        std::fs::create_dir(t.path().join(".git")).unwrap();
+        std::fs::write(t.path().join(".gitmodules"), "[submodule \"x\"]\n\tpath = libs/x\n\turl = ../x\n").unwrap();
+        assert_eq!(submodule(&t.path().join("libs/x")).map(|s| s.1).as_deref(), Some("libs/x"));
+        assert_eq!(submodule(&t.path().join("libs/otro")), None);
     }
 
     #[test]

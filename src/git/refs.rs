@@ -177,6 +177,18 @@ pub fn web_url(remote: &str) -> Option<String> {
     Some(format!("https://{host}/{path}"))
 }
 
+/// La dirección sin la clave que pueda llevar, para poder guardarla.
+pub fn without_password(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else { return url.to_owned() };
+    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let Some((user, host)) = host.rsplit_once('@') else { return url.to_owned() };
+    // En https el usuario suele ser un token; en ssh hace falta para conectarse.
+    match user.split(':').next().filter(|_| !scheme.starts_with("http")) {
+        Some(user) => format!("{scheme}://{user}@{host}{path}"),
+        None => format!("{scheme}://{host}{path}"),
+    }
+}
+
 /// Nombre de carpeta sugerido al clonar.
 pub fn clone_dir_name(url: &str) -> String {
     let u = url.trim().trim_end_matches('/').trim_end_matches(".git");

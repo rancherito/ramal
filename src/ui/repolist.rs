@@ -307,6 +307,13 @@ fn repo(app: &mut App, i: usize, short: bool, on: bool, ui: &mut Ui) {
             right -= 6.0;
         }
     }
+    let gone = missing && known.is_some_and(|k| k.meta.gone);
+    if gone {
+        let g = widgets::galley(ui, "Descargar", 11.5, SEMIBOLD, p.accent_text, 80.0);
+        right -= g.size().x;
+        ui.painter().galley(pos2(right, y - g.size().y / 2.0), g, p.accent_text);
+        right -= 7.0;
+    }
     let color = if missing { p.faint } else if current { p.text } else { p.dim };
     let (icon, tone) = if missing { (Icon::Warn, p.del) } else { (Icon::Folder, if current { p.accent_text } else { p.faint }) };
     icons::draw(ui.painter(), pos2(rect.left() + 22.0, y), 12.0, icon, tone);
@@ -328,10 +335,20 @@ fn repo(app: &mut App, i: usize, short: bool, on: bool, ui: &mut Ui) {
     let (path, pinned, alias) = (r.path.clone(), r.pinned, r.alias.clone().unwrap_or_default());
     let web = known.and_then(|k| k.meta.web.clone());
     let cmds = &mut app.cmds;
-    if resp.clicked() && !missing {
+    // Si no está, abrirlo ofrece cómo recuperarlo.
+    if resp.clicked() && (!missing || gone) {
         cmds.push(if current { Cmd::Touch } else { Cmd::Open(path.clone()) });
     }
     resp.context_menu(|ui| {
+        if gone {
+            if widgets::item(ui, "Volver a descargar…", true) {
+                cmds.push(Cmd::Open(path.clone()));
+            }
+            if widgets::item(ui, "Buscar la carpeta…", true) {
+                cmds.push(Cmd::Locate(path.clone()));
+            }
+            widgets::separator(ui);
+        }
         if widgets::item(ui, if pinned { "Quitar de Fijados" } else { "Fijar arriba" }, true) {
             cmds.push(Cmd::Pin(path.clone(), !pinned));
         }

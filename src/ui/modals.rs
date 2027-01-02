@@ -9,10 +9,10 @@ use crate::config::{Config, Theme};
 use crate::git::refs::Stash;
 use crate::git::{GitError, ops, refs};
 use crate::git::status::FileChange;
-use crate::github::Accounts;
+use crate::github::{Accounts, HostedRepo};
 use crate::secrets::Finding;
 use egui::{Id, Key, Margin, Sense, Ui, vec2};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
 pub enum Modal {
@@ -25,6 +25,10 @@ pub enum Modal {
     AddRemote(String),
     Clone { url: String, dir: String, filter: String },
     Init { name: String, dir: String },
+    /// La carpeta de un repositorio de la lista ya no existe. `url`: de dónde
+    /// descargarlo; `None` mientras se busca en la cuenta. `inside`: el repositorio
+    /// del que es submódulo.
+    Lost { path: PathBuf, url: Option<String>, found: Vec<String>, inside: Option<PathBuf> },
     SwitchBlocked { name: String, remote: bool },
     NotARepo(PathBuf),
     ErrorDetail(GitError),
@@ -169,6 +173,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let width = match m {
         Modal::Clone { .. } | Modal::ErrorDetail(_) | Modal::Found(_) | Modal::Secrets { .. } => 560.0,
         Modal::Settings { .. } => 460.0,
+        Modal::Lost { .. } => 520.0,
         _ => 420.0,
     };
     let r = egui::Modal::new(Id::unique("diálogo")).frame(palette::frame(ctx, 20)).show(ctx, |ui| {
@@ -256,6 +261,7 @@ fn content(app: &mut App, m: &mut Modal, ui: &mut Ui) -> Flow {
             let ok = !name.trim().is_empty() && !dest.join(".git").exists();
             decide(buttons(ui, "Crear repositorio", Kind::Primary, ok), || Cmd::Init(dest))
         }
+        Modal::Lost { path, url, found, inside } => lost(app, path, url, found, inside.as_deref(), ui),
         Modal::SwitchBlocked { name, remote } => {
             title(ui, "Tienes cambios que chocan");
             dim(ui, &format!("Archivos que editaste son distintos en {name}. Puedo guardarlos en un borrador y cambiar de rama; luego los recuperas desde el panel lateral."));
@@ -583,6 +589,94 @@ fn clone(app: &mut App, url: &mut String, dir: &mut String, filter: &mut String,
     }
     let ok = !name.is_empty() && !exists && app.busy.is_none();
     decide(buttons(ui, "Clonar", Kind::Primary, ok), || Cmd::Clone { url: full, dest })
+}
+
+/// La dirección como se lee: sin `https://` ni `.git`.
+fn short_url(url: &str) -> String {
+    refs::web_url(url).map_or_else(|| url.to_owned(), |w| w.trim_start_matches("https://").to_owned())
+}
+
+fn lost(
+    app: &App,
+    path: &Path,
+    url: &mut Option<String>,
+    found: &mut Vec<String>,
+    inside: Option<&Path>,
+    ui: &mut Ui,
+) -> Flow {
+    let p = pal(ui);
+    title(ui, &format!("{} no está en tu equipo", app.cfg.label(path)));
+    dim(ui, &format!("Su carpeta era {}. Se movió, se borró o está en un disco sin conectar.", palette::tilde(path)));
+    ui.add_space(6.0);
+    if let Some(top) = inside {
+        let top = app.cfg.label(top);
+        dim(ui, &format!("Es un submódulo de {top}. Puedes descargarlo otra vez, en el commit que {top} tiene anotado."));
+    } else if url.is_none() {
+        // Ramal no llegó a ver su remoto: en la cuenta suele llamarse como la carpeta.
+        match &app.hosted {
+            None => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    dim(ui, "Buscándolo en tu cuenta de GitHub");
+                });
+            }
+            Some(list) => {
+                let name = crate::git::status::name_of(path);
+                let same = |r: &&HostedRepo| r.name.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case(&name));
+                *found = list.iter().flatten().filter(same).map(|r| r.url.clone()).collect();
+                *url = Some(found.first().cloned().unwrap_or_default());
+            }
+        }
+    }
+    if let Some(url) = url.as_mut().filter(|_| inside.is_none()) {
+        match &found[..] {
+            [] if app.cfg.repo(path).is_some_and(|r| r.url.as_ref() == Some(url)) => {
+                dim(ui, &format!("Puedes descargarlo otra vez de {}, en la misma carpeta.", short_url(url)));
+            }
+            [] => {
+                dim(ui, "No sé de dónde descargarlo. Si lo sabes, escribe su dirección.");
+                let r = field(ui, "Dirección o dueño/repositorio", "url perdida", url, "cuenta/repositorio");
+                focus_once(ui, &r);
+            }
+            [one] => dim(ui, &format!("En tu GitHub hay uno con el mismo nombre: {}. Puedes descargarlo en la misma carpeta.", short_url(one))),
+            many => {
+                dim(ui, "En tu GitHub hay varios con el mismo nombre. Elige cuál descargar:");
+                egui::ScrollArea::vertical().max_height(140.0).auto_shrink([false, true]).show(ui, |ui| {
+                    for u in many {
+                        if widgets::row_item(ui, &short_url(u), if u == url { "✓" } else { "" }, true, false) {
+                            *url = u.clone();
+                        }
+                    }
+                });
+            }
+        }
+    }
+    let known = inside.is_some() || url.as_ref().is_some_and(|u| !u.trim().is_empty());
+    if known {
+        ui.colored_label(p.faint, "Lo que no habías enviado no vuelve con la descarga.");
+    }
+    ui.add_space(12.0);
+    let ready = known && app.busy.is_none();
+    let mut flow = Flow::Keep;
+    ui.horizontal(|ui| {
+        if Btn::new("Buscar la carpeta…").height(30.0).show(ui).on_hover_text("Si la moviste, indica dónde está ahora").clicked() {
+            flow = Flow::Run(Cmd::Locate(path.to_owned()));
+        }
+        if Btn::new("Quitar de la lista").kind(Kind::Ghost).height(30.0).show(ui).clicked() {
+            flow = Flow::Run(Cmd::Forget(path.to_owned()));
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            let b = Btn::new("Volver a descargar").kind(Kind::Primary).height(30.0).enabled(ready).show(ui);
+            if b.clicked() || ready && ui.input(|i| i.key_pressed(Key::Enter)) {
+                let url = refs::expand_clone_url(url.as_deref().unwrap_or_default());
+                flow = Flow::Run(Cmd::Restore { url, path: path.to_owned() });
+            }
+            if Btn::new("Cancelar").kind(Kind::Ghost).height(30.0).show(ui).clicked() {
+                flow = Flow::Close;
+            }
+        });
+    });
+    flow
 }
 
 /// Pie de un diálogo que no tiene nada que confirmar.

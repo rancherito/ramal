@@ -633,6 +633,20 @@ fn urls() {
 }
 
 #[test]
+fn addresses_are_kept_without_their_password() {
+    for (url, want) in [
+        ("https://ana:clave@github.com/a/b.git", "https://github.com/a/b.git"),
+        ("https://token@github.com/a/b", "https://github.com/a/b"),
+        ("https://github.com/a/b@c", "https://github.com/a/b@c"),
+        ("ssh://git:clave@host.com:22/a", "ssh://git@host.com:22/a"),
+        ("git@github.com:a/b.git", "git@github.com:a/b.git"),
+        ("/tmp/a@b", "/tmp/a@b"),
+    ] {
+        assert_eq!(refs::without_password(url), want);
+    }
+}
+
+#[test]
 fn progress_lines() {
     let p = cmd::parse_progress("Receiving objects:  45% (45/100), 1.2 MiB");
     assert_eq!((p.text.as_str(), p.fraction), ("Descargando", Some(0.45)));

@@ -42,7 +42,7 @@ use remote::{Failed, FetchAll, Quiet, settle};
 use toasts::Toast;
 use session::{Draft, Session, Tab, Writing};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use theme::pal;
@@ -99,6 +99,11 @@ pub enum Cmd {
     AddRemote(String),
     Clone { url: String, dest: PathBuf },
     Init(PathBuf),
+    /// Vuelve a descargar uno de la lista cuya carpeta se perdió. Un submódulo ya
+    /// dice de dónde: no usa `url`.
+    Restore { url: String, path: PathBuf },
+    /// Su carpeta se movió: pregunta dónde está ahora.
+    Locate(PathBuf),
     SetIdentity(String, String),
     LoadHosted,
     CancelOp,
@@ -320,6 +325,26 @@ impl App {
         });
     }
 
+    fn relocated(&mut self, old: &Path, new: PathBuf) {
+        self.cfg.relocate(old, &new);
+        self.repos.remove(old);
+        if let Some(d) = self.drafts.remove(old) {
+            self.drafts.insert(new.clone(), d);
+        }
+        self.load_repos();
+        self.open(new);
+    }
+
+    /// Un repositorio de la lista cuya carpeta ya no existe: qué se puede hacer.
+    fn lost(&mut self, path: PathBuf) {
+        let url = self.cfg.repo(&path).and_then(|r| r.url.clone());
+        let inside = repos::submodule(&path).map(|s| s.0);
+        if url.is_none() && inside.is_none() {
+            self.cmds.push(Cmd::LoadHosted);
+        }
+        self.modal = Some(Modal::Lost { path, url, found: Vec::new(), inside });
+    }
+
     /// Lee en paralelo el estado de todos los repositorios de la lista.
     fn load_repos(&mut self) {
         self.repos_at = Some(Instant::now());
@@ -500,6 +525,7 @@ impl App {
             Event::Opened { path, result } => {
                 match result {
                     Ok(info) => self.opened(info),
+                    Err(_) if !path.exists() && self.cfg.repo(&path).is_some() => self.lost(path),
                     Err(_) if !path.exists() => {
                         self.fail(GitError::new(format!("Ya no existe la carpeta {}", path.display())));
                     }
@@ -527,7 +553,13 @@ impl App {
                 return;
             }
             Event::Metas(m) => {
-                for (p, meta) in m {
+                self.cfg.remember(m.iter().filter_map(|(p, x)| Some((p.as_path(), x.url.as_deref()?))));
+                for (p, mut meta) in m {
+                    if meta.gone {
+                        // Sin carpeta que leer: lo último que se supo.
+                        let url = self.cfg.repo(&p).and_then(|r| r.url.as_deref());
+                        meta = Meta { gone: true, parent: meta.parent, ..Meta::of(url) };
+                    }
                     self.repos.entry(p).or_default().meta = meta;
                 }
                 return;
@@ -1138,6 +1170,26 @@ impl App {
                 self.cfg.clone_dir = dest.parent().map(Into::into);
                 self.cfg.save();
                 self.net("Clonando", move |c, on| ops::clone(&url, &dest, c, on).map(|()| Outcome::Cloned(dest)));
+            }
+            // En su misma carpeta: conserva el nombre y el sitio en la lista.
+            Cmd::Restore { url, path } => {
+                self.net("Descargando", move |c, on| {
+                    match repos::submodule(&path) {
+                        Some((top, rel)) => ops::submodule(&top, &rel, c, on)?,
+                        None => ops::clone(&url, &path, c, on)?,
+                    }
+                    Ok(Outcome::Cloned(path))
+                });
+            }
+            Cmd::Locate(old) => {
+                let Some(p) = rfd::FileDialog::new().set_title("Elige dónde está ahora").pick_folder() else {
+                    self.lost(old);
+                    return;
+                };
+                match RepoInfo::open(&p) {
+                    Ok(i) => self.relocated(&old, i.root),
+                    Err(_) => self.fail(GitError::new(format!("{} no es un repositorio de Git", palette::tilde(&p)))),
+                }
             }
             Cmd::Init(p) => match ops::init(&p) {
                 Ok(()) => self.open(p),

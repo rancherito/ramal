@@ -20,11 +20,15 @@ pub struct Repo {
     pub alias: Option<String>,
     #[serde(default)]
     pub pinned: bool,
+    /// Dirección del remoto, sin claves: si la carpeta se pierde, de dónde volver
+    /// a descargarla.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 impl Repo {
     pub fn new(path: &Path) -> Self {
-        Self { path: path.to_owned(), alias: None, pinned: false }
+        Self { path: path.to_owned(), alias: None, pinned: false, url: None }
     }
 
     pub fn label(&self) -> String {
@@ -252,6 +256,33 @@ impl Config {
         }
     }
 
+    /// Anota de dónde viene cada uno. Solo guarda si algo cambió.
+    pub fn remember<'a>(&mut self, urls: impl Iterator<Item = (&'a Path, &'a str)>) {
+        let mut new = false;
+        for (path, url) in urls {
+            if let Some(r) = self.repos.iter_mut().find(|r| r.path == path && r.url.as_deref() != Some(url)) {
+                r.url = Some(url.to_owned());
+                new = true;
+            }
+        }
+        if new {
+            self.save();
+        }
+    }
+
+    /// La carpeta está ahora en otro lugar: conserva su nombre y su sitio en la lista.
+    pub fn relocate(&mut self, old: &Path, new: &Path) {
+        if old == new {
+            return;
+        }
+        self.repos.retain(|r| r.path != new);
+        self.recent.retain(|p| p != new);
+        let paths = self.repos.iter_mut().map(|r| &mut r.path).chain(&mut self.recent).chain(&mut self.current);
+        paths.filter(|p| *p == old).for_each(|p| *p = new.to_owned());
+        self.sort();
+        self.save();
+    }
+
     pub fn forget(&mut self, path: &Path) {
         self.repos.retain(|r| r.path != path);
         self.recent.retain(|r| r != path);
@@ -294,5 +325,23 @@ mod tests {
             assert!(matches!(Config::load_from(t.path()).damage, Some(Damage::Saved(_))), "{broken}");
         }
         assert_eq!(Config::load_from(&t.path().join("no existe")).damage, None);
+    }
+
+    #[test]
+    fn a_moved_folder_keeps_its_name_and_its_place() {
+        let (a, b, c) = (Path::new("/a"), Path::new("/b"), Path::new("/c"));
+        // Bloqueada, para que la prueba no escriba en la configuración de verdad.
+        let mut cfg = Config { damage: Some(Damage::Locked), ..Default::default() };
+        cfg.repos = vec![Repo { alias: Some("web".into()), pinned: true, ..Repo::new(a) }, Repo::new(b)];
+        cfg.recent = vec![b.into(), a.into()];
+        cfg.current = Some(a.into());
+        cfg.remember([(a, "https://github.com/o/a.git"), (c, "no está en la lista")].into_iter());
+        cfg.relocate(a, c);
+        let r = cfg.repo(c).unwrap();
+        assert_eq!((r.label().as_str(), r.pinned, r.url.as_deref()), ("web", true, Some("https://github.com/o/a.git")));
+        assert_eq!((cfg.recent.clone(), cfg.current.as_deref(), cfg.repos.len()), (vec![b.into(), c.into()], Some(c), 2));
+        // La nueva carpeta ya estaba en la lista: queda una sola.
+        cfg.relocate(c, b);
+        assert_eq!((cfg.repos.len(), cfg.recent.len(), cfg.label(b).as_str()), (1, 1, "web"));
     }
 }

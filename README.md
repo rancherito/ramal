@@ -38,6 +38,9 @@ Desktop (con alias), busca repositorios en una carpeta, abre, clona o crea. Con 
 lista cerrada, el número junto al nombre dice cuántos otros tienen algo pendiente.
 El estado se relee al volver a la ventana.
 
+Si la carpeta de uno ya no existe, un clic en él permite volver a descargarlo en el
+mismo lugar, indicar a dónde se movió o quitarlo de la lista.
+
 Al abrir un repositorio se consulta su remoto en segundo plano, si la última
 consulta tiene más de un minuto; luego cada 10 minutos. Pasar de largo por la
 lista no consulta nada, y tras un fallo se espera cada vez más. Para los demás,
